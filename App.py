@@ -683,6 +683,15 @@ input, textarea {
 }
 [data-testid="stAlert"] * { color: var(--info-text) !important; }
 
+/* GPS warning uses a pale surface in both themes; pin its text to a dark
+   foreground so the app's dark-theme text rules cannot wash it out. */
+#rs-gps-warning,
+#rs-gps-warning * {
+    color: #172033 !important;
+    -webkit-text-fill-color: #172033 !important;
+    opacity: 1 !important;
+}
+
 /* ---------- BUTTONS ---------- */
 
 .stButton > button {
@@ -1243,6 +1252,7 @@ def speak_yolo_hazard(close_hazard):
         return
 
     hazard_name = None
+    hazard_key = None
     if close_hazard:
         hazard_name = display_detection_label(
             close_hazard.upper()
@@ -1251,10 +1261,24 @@ def speak_yolo_hazard(close_hazard):
             road_type,
             display_safe_speed,
             voice_lang,
-            close_hazard=hazard_name
+            close_hazard=hazard_name,
+            current_speed=display_speed,
+            risk_score=display_risk,
+            stopping_distance=display_stopping_dist,
+            curve_distance=(
+                gps_data.get("curve_distance") if gps_active else None
+            ),
+            curve_radius=(display_radius if gps_active else None),
         )
-        hazard_key = hazard_name.casefold()
+        hazard_key = str(close_hazard).casefold()
         priority = 88 if hazard_key in {"person", "pedestrian", "bicycle", "motorcycle"} else 76
+        if display_is_overspeeding:
+            priority += 8
+        if display_risk >= 70:
+            priority += 8
+        if gps_active and gps_data.get("curve_distance") is not None:
+            if gps_data["curve_distance"] <= display_stopping_dist:
+                priority = max(priority, 100)
         enqueue_alert(
             st.session_state,
             {
@@ -1272,7 +1296,7 @@ def speak_yolo_hazard(close_hazard):
             next_alert["language"]
         )
         st.session_state.last_browser_speech_at = time.time()
-        if hazard_name and next_alert["key"] == "vision:" + hazard_name.casefold():
+        if hazard_key and next_alert["key"] == "vision:" + hazard_key:
             st.session_state.last_voice_alerts[hazard_name] = time.time()
 
 # =========================================================
@@ -2033,6 +2057,11 @@ with left_col:
     vision_safe_speed = display_safe_speed
     vision_stopping_dist = display_stopping_dist
     vision_overspeeding = display_is_overspeeding
+    vision_risk = display_risk
+    vision_curve_radius = display_radius if gps_active else None
+    vision_curve_distance = (
+        gps_data.get("curve_distance") if gps_active else None
+    )
 
     # -----------------------------------------------------
     # UPLOADED VIDEO MODE
@@ -2075,7 +2104,32 @@ with left_col:
                 st.session_state.processed_video_id == video_id
             )
 
-        if uploaded_video and run_ai and not already_processed:
+        reprocess_requested = False
+        if uploaded_video and run_ai and video_id:
+            reprocess_requested = st.button(
+                ui_text(
+                    "🔄 Reprocess this video",
+                    "🔄 इसी वीडियो को फिर से प्रोसेस करें"
+                ),
+                disabled=not already_processed,
+                key=f"reprocess_video_{video_id[:12]}"
+            )
+
+        if uploaded_video and run_ai and (
+            not already_processed or reprocess_requested
+        ):
+
+            if reprocess_requested:
+                # Show a fresh result list for the intentional replay.
+                st.session_state.video_events = []
+                clear_pending_alerts(st.session_state, "vision:")
+                last_sent = st.session_state.setdefault(
+                    "alert_last_sent", {}
+                )
+                st.session_state["alert_last_sent"] = {
+                    key: value for key, value in last_sent.items()
+                    if not key.startswith("vision:")
+                }
 
             temp_path = None
             cap = None
@@ -2151,7 +2205,10 @@ with left_col:
                                 vision_speed,
                                 vision_safe_speed,
                                 vision_stopping_dist,
-                                vision_overspeeding
+                                vision_overspeeding,
+                                risk_score=vision_risk,
+                                curve_radius=vision_curve_radius,
+                                curve_distance=vision_curve_distance
                             )
                         )
 
@@ -2243,11 +2300,15 @@ with left_col:
                     show(
                         st, "info",
                         ui_text(
-                            "Note: Processing runs in the current Streamlit session. Map event locations are estimates, not verified GPS coordinates.",
-                            "ध्यान दें: प्रोसेसिंग इसी Streamlit सेशन में होती है। मैप पर घटना की जगह अनुमानित है, GPS से जाँची हुई नहीं।"
+                            "Video detections have no GPS coordinates unless separately supplied by a valid live GPS fix.",
+                            "वीडियो से मिली पहचान के GPS coordinates नहीं होते, जब तक अलग से मान्य live GPS स्थान उपलब्ध न हो।"
                         ),
                         "ℹ️"
                     )
+
+                    # Rerun once so the replay button becomes enabled and
+                    # Streamlit does not leave the just-completed button stale.
+                    st.rerun()
 
             except Exception as e:
 
@@ -2354,7 +2415,10 @@ with left_col:
                                 vision_speed,
                                 vision_safe_speed,
                                 vision_stopping_dist,
-                                vision_overspeeding
+                                vision_overspeeding,
+                                risk_score=vision_risk,
+                                curve_radius=vision_curve_radius,
+                                curve_distance=vision_curve_distance
                             )
                         )
 

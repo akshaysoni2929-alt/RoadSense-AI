@@ -129,12 +129,17 @@ def show_gps_warning(st, message):
     """Show a GPS warning with readable contrast against the app theme."""
     safe_message = html.escape(str(message))
     st.markdown(
-        '<div role="alert" style="background:#fff8df;'
+        '<div id="rs-gps-warning" role="alert" style="color-scheme:light;'
+        'background:#fff8df;'
         'border:1px solid #e2c15d;border-radius:12px;'
         'padding:0.85rem 1rem;display:flex;align-items:center;gap:0.6rem;'
-        'line-height:1.5;color:#172033 !important;margin:0.5rem 0;">'
+        'line-height:1.5;color:#172033 !important;'
+        '-webkit-text-fill-color:#172033 !important;'
+        'opacity:1 !important;margin:0.5rem 0;">'
         '<span aria-hidden="true">⚠️</span>'
-        f'<span style="color:#172033 !important;">{safe_message}</span>'
+        f'<span style="color:#172033 !important;'
+        f'-webkit-text-fill-color:#172033 !important;'
+        f'opacity:1 !important;">{safe_message}</span>'
         '</div>',
         unsafe_allow_html=True
     )

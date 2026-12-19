@@ -1,4 +1,6 @@
 
+import math
+
 import cv2
 from ultralytics import YOLO
 
@@ -11,28 +13,43 @@ def get_voice_alert_text(
     road_type,
     safe_speed,
     lang_choice,
-    close_hazard=None
+    close_hazard=None,
+    current_speed=None,
+    risk_score=None,
+    stopping_distance=None,
+    curve_distance=None,
+    curve_radius=None,
 ):
     messages = {
         "Hindi (हिंदी)": {
             "hazard": "सावधान! आगे {hazard} है। कृपया गति कम करें।",
-            "road": "सावधान! आगे {road} है। गति {speed} km/h से कम रखें।"
+            "road": "सावधान! आगे {road} है। गति {speed} km/h से कम रखें।",
+            "physics": " गति {current} km/h, सुरक्षित सीमा {safe} km/h, जोखिम {risk}% और रुकने की दूरी {stopping} m है।",
+            "curve": " आगे मोड़ {distance} m पर है; उसकी त्रिज्या {radius} m है।"
         },
         "English": {
             "hazard": "Caution! {hazard} detected ahead. Please reduce your speed.",
-            "road": "Caution! {road} ahead. Keep your speed below {speed} kilometers per hour."
+            "road": "Caution! {road} ahead. Keep your speed below {speed} kilometers per hour.",
+            "physics": " Speed is {current} km/h, safe limit {safe} km/h, risk index {risk}%, and calculated stopping distance {stopping} m.",
+            "curve": " A curve is {distance} m ahead with a calculated radius of {radius} m."
         },
         "Marathi (मराठी)": {
             "hazard": "Savdhan! Pudhe {hazard} disat aahe. Veg kami kara.",
-            "road": "Savdhan! Pudhe {road} aahe. Veg {speed} peksha kami theva."
+            "road": "Savdhan! Pudhe {road} aahe. Veg {speed} peksha kami theva.",
+            "physics": " Veg {current} km/h, surakshit maryada {safe} km/h, jokhim {risk}% ani thambnyache antar {stopping} m aahe.",
+            "curve": " Pudhe valan {distance} m var aahe; trijya {radius} m aahe."
         },
         "Tamil (தமிழ்)": {
             "hazard": "Echarikkai! Munnal {hazard} ullathu. Vegathai kuraikkavum.",
-            "road": "Echarikkai! Munnal {road} ullathu. Vegathai {speed} kku keezhe vaikkavum."
+            "road": "Echarikkai! Munnal {road} ullathu. Vegathai {speed} kku keezhe vaikkavum.",
+            "physics": " Vegam {current} km/h, paadhukaappana varambu {safe} km/h, aabathu {risk}%, niruththa vendiya thooram {stopping} m.",
+            "curve": " Munnal valaivu {distance} m-il ullathu; athan aaram {radius} m."
         },
         "Telugu (తెలుగు)": {
             "hazard": "Jagratha! Mundu {hazard} undi. Vegam tagginchandi.",
-            "road": "Jagratha! Mundu {road} undi. Vegam {speed} kanna takkuvaga unchandi."
+            "road": "Jagratha! Mundu {road} undi. Vegam {speed} kanna takkuvaga unchandi.",
+            "physics": " Vegam {current} km/h, surakshita parimiti {safe} km/h, pramadam {risk}%, aapadaniki dooram {stopping} m.",
+            "curve": " Mundu malupu {distance} m daggara undi; vyaasaardham {radius} m."
         }
     }
 
@@ -42,9 +59,45 @@ def get_voice_alert_text(
     )
 
     if close_hazard:
-        return selected["hazard"].format(
+        alert = selected["hazard"].format(
             hazard=close_hazard
         )
+        physics_values = {}
+        for name, value in (
+            ("current", current_speed),
+            ("safe", safe_speed),
+            ("risk", risk_score),
+            ("stopping", stopping_distance),
+        ):
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(number):
+                physics_values[name] = (
+                    f"{number:.1f}" if name == "stopping"
+                    else f"{number:.0f}"
+                )
+
+        if len(physics_values) == 4:
+            alert += selected["physics"].format(**physics_values)
+
+        try:
+            curve_distance_value = float(curve_distance)
+            curve_radius_value = float(curve_radius)
+        except (TypeError, ValueError, OverflowError):
+            curve_distance_value = curve_radius_value = math.nan
+        if (
+            math.isfinite(curve_distance_value)
+            and curve_distance_value >= 0
+            and math.isfinite(curve_radius_value)
+            and curve_radius_value > 0
+        ):
+            alert += selected["curve"].format(
+                distance=f"{curve_distance_value:.0f}",
+                radius=f"{curve_radius_value:.1f}",
+            )
+        return alert
 
     return selected["road"].format(
         road=road_type,
@@ -58,7 +111,10 @@ def process_video_frame(
     current_speed,
     safe_speed,
     stopping_dist,
-    is_overspeeding
+    is_overspeeding,
+    risk_score=None,
+    curve_radius=None,
+    curve_distance=None,
 ):
     frame = cv2.resize(frame, (720, 405))
 
@@ -151,7 +207,7 @@ def process_video_frame(
     cv2.rectangle(
         overlay,
         (12, 12),
-        (430, 82),
+        (650, 108),
         (10, 15, 25),
         -1
     )
@@ -167,6 +223,7 @@ def process_video_frame(
 
     alert_active = (
         is_overspeeding
+        or (risk_score is not None and risk_score >= 70)
         or close_obstacle_label is not None
     )
 
@@ -179,7 +236,7 @@ def process_video_frame(
     cv2.rectangle(
         frame,
         (12, 12),
-        (18, 82),
+        (18, 108),
         status_color,
         -1
     )
@@ -201,13 +258,36 @@ def process_video_frame(
 
     cv2.putText(
         frame,
-        f"STOPPING DIST: {stopping_dist}m | {status_text}",
+        f"STOP: {stopping_dist}m | RISK: {risk_score if risk_score is not None else '—'}% | {status_text}",
         (28, 63),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.5,
         status_color,
         2
     )
+
+    try:
+        valid_curve = (
+            curve_distance is not None
+            and curve_radius is not None
+            and math.isfinite(float(curve_distance))
+            and math.isfinite(float(curve_radius))
+            and float(curve_distance) >= 0
+            and float(curve_radius) > 0
+        )
+    except (TypeError, ValueError, OverflowError):
+        valid_curve = False
+
+    if valid_curve:
+        cv2.putText(
+            frame,
+            f"CURVE AHEAD: {float(curve_distance):.0f}m | RADIUS: {float(curve_radius):.1f}m",
+            (28, 92),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            status_color,
+            1
+        )
 
     return (
         cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
