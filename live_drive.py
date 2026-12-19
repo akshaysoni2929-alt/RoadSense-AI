@@ -422,7 +422,6 @@ def live_panel(base_speed, weather, zone, voice_lang, audio,
     import folium
     import osmnx as ox
 
-    from streamlit_folium import st_folium
     from gps_bridge import BRIDGE, start_bridge_server
     from alert_coordinator import (
         clear_pending_alerts,
@@ -741,6 +740,9 @@ def live_panel(base_speed, weather, zone, voice_lang, audio,
             # Send current GPS readings to the main App.py dashboard.
             st.session_state["gps_telemetry"] = {
                 "speed": speed,
+                "lat": lat,
+                "lon": lon,
+                "gps_accuracy": accuracy,
                 "safe_speed": safe,
                 "stopping_distance": stopping_distance,
                 "risk": risk,
@@ -824,12 +826,6 @@ def live_panel(base_speed, weather, zone, voice_lang, audio,
             )
         ).add_to(m)
 
-        st_folium(
-            m,
-            height=300,
-            use_container_width=True,
-            key="rs_live_map",
-            returned_objects=[]
-        )
+        components.html(m.get_root().render(), height=300, scrolling=False)
 
     panel()

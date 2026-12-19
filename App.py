@@ -9,10 +9,9 @@ import json
 import os
 import math
 import pandas as pd
-from osm_engine import CSV_FILE
+from osm_engine import CSV_FILE, GEOJSON_FILE
 import html as htmllib
 
-from streamlit_folium import st_folium
 from speed_engine import (
     calculate_turn_radius,
     calculate_safe_speed_and_physics
@@ -43,28 +42,6 @@ st.set_page_config(
 # =========================================================
 # 2. SESSION STATE
 # =========================================================
-
-if "live_pins" not in st.session_state:
-    st.session_state.live_pins = [
-        {
-            "lat": 22.6350,
-            "lon": 75.8100,
-            "desc": "Demo: Blind Turn | Safe Limit: 35 km/h",
-            "color": "red"
-        },
-        {
-            "lat": 22.6180,
-            "lon": 75.7950,
-            "desc": "Demo: Speed Breaker & Potholes",
-            "color": "orange"
-        },
-        {
-            "lat": 22.6420,
-            "lon": 75.8220,
-            "desc": "Demo: Village Crossing Zone",
-            "color": "blue"
-        }
-    ]
 
 if "video_events" not in st.session_state:
     st.session_state.video_events = []
@@ -2128,6 +2105,8 @@ with left_col:
                     )
 
                     frame_number = 0
+                    ui_update_interval = 4
+                    last_processed_rgb = None
 
                     while cap.isOpened():
 
@@ -2149,13 +2128,20 @@ with left_col:
 
                         frame_number += 1
 
-                        video_box.image(
-                            processed_rgb,
-                            channels="RGB",
-                            width="stretch"
+                        last_processed_rgb = processed_rgb
+                        should_refresh_video_ui = (
+                            frame_number % ui_update_interval == 0
+                            or (total_frames > 0 and frame_number == total_frames)
                         )
 
-                        if total_frames > 0:
+                        if should_refresh_video_ui:
+                            video_box.image(
+                                processed_rgb,
+                                channels="RGB",
+                                width="stretch"
+                            )
+
+                        if total_frames > 0 and should_refresh_video_ui:
 
                             progress_value = min(
                                 frame_number / total_frames,
@@ -2171,7 +2157,7 @@ with left_col:
                                 )
                             )
 
-                        else:
+                        elif total_frames <= 0 and should_refresh_video_ui:
 
                             frame_text.caption(
                                 ui_text(
@@ -2207,6 +2193,12 @@ with left_col:
                                 "⚠️"
                             )
 
+                    if last_processed_rgb is not None and frame_number % ui_update_interval:
+                        video_box.image(
+                            last_processed_rgb,
+                            channels="RGB",
+                            width="stretch"
+                        )
                     progress.progress(1.0)
                     st.session_state.processed_video_id = video_id
 
@@ -2399,22 +2391,89 @@ with right_col:
     )
 
     st.markdown(
-        f'<div class="section-description">{ui_text("Demo hazard locations and AI-generated event estimates", "डेमो खतरे और AI से पहचानी गई घटनाओं की अनुमानित जगहें")}</div>',
+        f'<div class="section-description">{ui_text("Verified NH52 geometry from local OSM data and current GPS when available", "स्थानीय OSM डेटा से NH52 सड़क और उपलब्ध होने पर मौजूदा GPS स्थान")}</div>',
         unsafe_allow_html=True
     )
 
+    road_geojson = None
+    road_points = []
+    if GEOJSON_FILE.exists():
+        try:
+            with GEOJSON_FILE.open("r", encoding="utf-8") as geojson_file:
+                candidate_geojson = json.load(geojson_file)
+
+            def collect_lon_lat(value, output):
+                if not isinstance(value, list):
+                    return
+                if (len(value) >= 2
+                        and isinstance(value[0], (int, float))
+                        and isinstance(value[1], (int, float))):
+                    output.append((float(value[0]), float(value[1])))
+                    return
+                for child in value:
+                    collect_lon_lat(child, output)
+
+            nh52_features = [
+                feature for feature in candidate_geojson.get("features", [])
+                if "NH52" in str(
+                    (feature.get("properties") or {}).get("ref", "")
+                ).upper().replace(" ", "")
+            ]
+            for feature in nh52_features:
+                geometry = feature.get("geometry") or {}
+                collect_lon_lat(geometry.get("coordinates"), road_points)
+            if nh52_features and road_points:
+                road_geojson = {
+                    "type": "FeatureCollection",
+                    "features": nh52_features,
+                }
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
+            st.warning(
+                ui_text(
+                    f"Local OSM road geometry could not be loaded: {esc(error)}",
+                    f"स्थानीय OSM सड़क डेटा लोड नहीं हुआ: {esc(error)}"
+                )
+            )
+
+    verified_fix = None
+    if gps_active:
+        try:
+            gps_lat = float(gps_data["lat"])
+            gps_lon = float(gps_data["lon"])
+            if (math.isfinite(gps_lat) and math.isfinite(gps_lon)
+                    and -90 <= gps_lat <= 90
+                    and -180 <= gps_lon <= 180):
+                verified_fix = (gps_lat, gps_lon)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            verified_fix = None
+
     st.metric(
-        ui_text("Hazard Nodes", "खतरे के स्थान"),
-        len(st.session_state.live_pins)
+        ui_text("Verified GPS Fix", "पुष्टि किया गया GPS स्थान"),
+        ui_text("Available", "उपलब्ध") if verified_fix else ui_text("Unavailable", "उपलब्ध नहीं")
     )
 
-    m = folium.Map(
-        location=[22.6243, 75.8021],
-        zoom_start=12,
-        tiles=map_style
-    )
+    map_points = road_points[:]
+    if verified_fix:
+        map_points.append((verified_fix[1], verified_fix[0]))
 
-    # st_folium renders inside an iframe, so page CSS cannot reach the
+    if map_points:
+        if verified_fix:
+            map_center = [verified_fix[0], verified_fix[1]]
+        else:
+            map_center = [
+                sum(point[1] for point in road_points) / len(road_points),
+                sum(point[0] for point in road_points) / len(road_points),
+            ]
+
+        m = folium.Map(
+            location=map_center,
+            zoom_start=14 if verified_fix else 12,
+            tiles=map_style
+        )
+    else:
+        m = None
+
+    # Folium is rendered in its own iframe, so page CSS cannot reach the
     # tiles. This style block is injected into the map document itself.
     map_css = """
     <style>
@@ -2441,42 +2500,68 @@ with right_col:
     for key, value in T.items():
         map_css = map_css.replace(f"__{key}__", value)
 
-    m.get_root().header.add_child(folium.Element(map_css))
+    if m is not None:
+        m.get_root().header.add_child(folium.Element(map_css))
 
-    for p in st.session_state.live_pins:
+        if road_geojson:
+            road_layer = folium.GeoJson(
+                road_geojson,
+                name="OpenStreetMap NH52 geometry",
+                style_function=lambda _feature: {
+                    "color": T["NEON"],
+                    "weight": 5,
+                    "opacity": 0.9,
+                },
+                tooltip="NH52 · OpenStreetMap road geometry",
+            ).add_to(m)
+            if not verified_fix:
+                m.fit_bounds(road_layer.get_bounds(), padding=(18, 18))
 
-        pin_description = p["desc"]
-        if voice_lang == "Hindi (हिंदी)":
-            pin_description = {
-                "Demo: Blind Turn | Safe Limit: 35 km/h":
-                    "डेमो: अंधा मोड़ | सुरक्षित सीमा: 35 km/h",
-                "Demo: Speed Breaker & Potholes":
-                    "डेमो: स्पीड ब्रेकर और गड्ढे",
-                "Demo: Village Crossing Zone":
-                    "डेमो: गाँव पार करने का क्षेत्र",
-            }.get(pin_description, pin_description)
+        if verified_fix:
+            accuracy_radius = float(gps_data.get("gps_accuracy", 0) or 0)
+            if math.isfinite(accuracy_radius) and accuracy_radius > 0:
+                folium.Circle(
+                    [verified_fix[0], verified_fix[1]],
+                    radius=accuracy_radius,
+                    color=T["NEON"],
+                    fill=False,
+                    tooltip=ui_text(
+                        f"GPS accuracy radius: {accuracy_radius:.0f} m",
+                        f"GPS सटीकता दायरा: {accuracy_radius:.0f} m"
+                    ),
+                ).add_to(m)
+            folium.Marker(
+                [verified_fix[0], verified_fix[1]],
+                tooltip=ui_text("Verified current GPS location", "पुष्टि किया गया मौजूदा GPS स्थान"),
+                popup=ui_text("Current GPS fix", "मौजूदा GPS स्थान"),
+                icon=folium.Icon(color="green", icon="info-sign"),
+            ).add_to(m)
 
-        folium.Marker(
-            [p["lat"], p["lon"]],
-            popup=pin_description,
-            tooltip=pin_description,
-            icon=folium.Icon(
-                color=p["color"],
-                icon="exclamation-sign"
+        components.html(m.get_root().render(), height=430, scrolling=False)
+    else:
+        st.info(
+            ui_text(
+                "No verified map geometry or current GPS fix is available, so no map is shown.",
+                "पुष्टि किया गया सड़क डेटा या मौजूदा GPS स्थान उपलब्ध नहीं है, इसलिए मैप नहीं दिखाया गया।"
             )
-        ).add_to(m)
+        )
 
-    st_folium(
-        m,
-        use_container_width=True,
-        height=430,
-        key="roadsense_hazard_map",
-        returned_objects=[]
-    )
-
-    st.caption(
-        ui_text("📍 Map pins currently use demo or estimated coordinates. Verified live GPS and cloud synchronization are not implemented yet.", "📍 मैप के निशान डेमो या अनुमानित जगहें दिखाते हैं। लाइव GPS से पुष्टि और क्लाउड सिंक अभी उपलब्ध नहीं हैं।")
-    )
+    if road_geojson and verified_fix:
+        map_note = ui_text(
+            "The line is bundled NH52 geometry from OSM. The marker and accuracy ring show a validated current GPS fix. Video detections are not assigned fabricated map locations.",
+            "रेखा bundled OSM डेटा की NH52 ज्योमेट्री है। मार्कर और सटीकता घेरा पुष्टि किया गया मौजूदा GPS स्थान दिखाते हैं। वीडियो पहचान को बनावटी जगह नहीं दी जाती।"
+        )
+    elif road_geojson:
+        map_note = ui_text(
+            "The line is bundled NH52 geometry from OSM. No validated live GPS fix is currently available; video detections have no map coordinates.",
+            "रेखा bundled OSM डेटा की NH52 ज्योमेट्री है। अभी पुष्टि किया गया GPS स्थान उपलब्ध नहीं है; वीडियो पहचान के GPS coordinates नहीं हैं।"
+        )
+    else:
+        map_note = ui_text(
+            "Only the validated GPS fix is shown. The bundled NH52 geometry is unavailable.",
+            "केवल पुष्टि किया गया GPS स्थान दिखाया गया है। Bundled NH52 सड़क डेटा उपलब्ध नहीं है।"
+        )
+    st.caption(map_note)
 
 # =========================================================
 # 16. EVENT SUMMARY

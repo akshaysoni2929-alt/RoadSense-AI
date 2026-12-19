@@ -7,4 +7,3 @@ shapely>=2.0
 geopandas>=1.0
 pandas>=2.0
 folium>=0.16
-streamlit-folium>=0.22
