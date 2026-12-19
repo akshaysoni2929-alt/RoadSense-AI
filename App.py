@@ -862,61 +862,95 @@ body, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
     background: #00E5FF !important;
 }
 
-/* ---------- RESPONSIVE PHONE LAYOUT ---------- */
+/* =====================================================
+   MOBILE LAYOUT  (phones, viewport <= 700px)
+   Everything below lives inside this media query, so the
+   desktop/laptop styles above are not affected.
+
+   Rows are matched by what they CONTAIN (:has) and their
+   direct children (> *) instead of Streamlit's internal
+   test-ids, because those names differ between Streamlit
+   versions ("column" vs "stColumn").
+   ===================================================== */
 
 @media (max-width: 700px) {
+
+    /* ---------- page frame ---------- */
+
     [data-testid="stMainBlockContainer"],
     .block-container {
-        padding: 0.65rem 0.75rem 1rem !important;
+        padding: 3.4rem 0.75rem 1.5rem !important;
     }
 
+    /* ---------- header ---------- */
+
     .rs-hero {
-        align-items: flex-start;
-        gap: 14px;
-        padding: 18px 16px;
+        flex-direction: column;
+        align-items: stretch;
+        flex-wrap: nowrap;
+        gap: 12px;
+        padding: 16px 14px;
         margin-bottom: 16px;
         border-radius: 18px;
     }
 
+    /* logo + title on one row, description and chips below */
     .rs-hero-left {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr);
+        grid-template-areas:
+            "logo title"
+            "tag  tag"
+            "chips chips";
+        column-gap: 12px;
+        row-gap: 10px;
         align-items: center;
-        gap: 12px;
         width: 100%;
         min-width: 0;
     }
 
-    .rs-hero-left > div:first-child { flex: 0 0 auto; }
-    .rs-hero-left > div:last-child { min-width: 0; }
+    .rs-hero-logo { grid-area: logo; line-height: 0; }
+    .rs-hero-text { display: contents; }
     .rs-logo { width: 52px; height: 52px; }
 
     .rs-title {
-        font-size: clamp(1.25rem, 6vw, 1.7rem);
-        letter-spacing: 0.5px;
+        grid-area: title;
+        min-width: 0;
+        font-size: clamp(1.1rem, 6.1vw, 1.6rem);
+        letter-spacing: 0.4px;
         line-height: 1.15;
-        overflow-wrap: anywhere;
+        white-space: nowrap;
     }
 
     .rs-tagline {
-        font-size: 0.88rem;
+        grid-area: tag;
+        margin-top: 0;
+        font-size: 0.9rem;
         line-height: 1.45;
     }
 
-    .rs-chips { gap: 6px; margin-top: 9px; }
+    .rs-chips {
+        grid-area: chips;
+        gap: 6px;
+        margin-top: 0;
+    }
+
     .rs-chips span {
         max-width: 100%;
-        padding: 5px 9px;
-        font-size: 10px;
+        padding: 4px 10px;
+        font-size: 10.5px;
         line-height: 1.35;
-        text-align: center;
         white-space: normal;
     }
 
     .rs-status {
         align-self: flex-start;
-        padding: 7px 12px;
-        font-size: 10px;
-        letter-spacing: 0.35px;
+        padding: 6px 12px;
+        font-size: 10.5px;
+        letter-spacing: 0.3px;
     }
+
+    /* ---------- section headings ---------- */
 
     .section-heading {
         font-family: 'Inter', sans-serif;
@@ -929,85 +963,231 @@ body, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
     .section-description {
         font-size: 0.84rem;
         line-height: 1.45;
+        margin-bottom: 10px;
     }
 
-    /* Keep the five desktop telemetry cards in a compact mobile grid. */
-    [data-testid="stHorizontalBlock"]:has(.speedometer-card) {
+    /* ---------- telemetry cards: speedometer full width, then 2 x 2 ---------- */
+
+    [data-testid="stHorizontalBlock"]:has(.hud-card) {
         display: grid !important;
         grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
-        align-items: stretch !important;
         gap: 10px !important;
+        align-items: stretch !important;
     }
 
-    [data-testid="stHorizontalBlock"]:has(.speedometer-card) > [data-testid="column"] {
+    [data-testid="stHorizontalBlock"]:has(.hud-card) > * {
         width: auto !important;
         min-width: 0 !important;
         flex: none !important;
         padding: 0 !important;
     }
 
-    [data-testid="stHorizontalBlock"]:has(.speedometer-card) > [data-testid="column"]:first-child {
+    [data-testid="stHorizontalBlock"]:has(.hud-card) > *:first-child {
         grid-column: 1 / -1;
     }
 
-    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .hud-card {
-        height: 158px;
-        min-height: 158px;
-        padding: 12px 9px;
+    /* Streamlit gives markdown blocks a -1rem bottom margin; inside the
+       card grid that makes each row 16px shorter than its card. */
+    [data-testid="stHorizontalBlock"]:has(.hud-card) [data-testid="stMarkdownContainer"] {
+        margin-bottom: 0 !important;
+    }
+
+    .hud-card {
+        height: 122px;
+        min-height: 122px;
+        padding: 10px 8px 12px;
         border-radius: 15px;
     }
 
-    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .speedometer-card {
-        height: 148px;
-        min-height: 148px;
+    /* touch screens keep :hover "stuck"; don't lift cards there */
+    .hud-card:hover,
+    .hud-card:active,
+    .hud-card:focus {
+        transform: none;
     }
 
-    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .speedometer-gauge {
-        width: 82px;
-        height: 82px;
-        flex-basis: 82px;
-        margin-top: 3px;
-    }
-
-    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .speedometer-center {
-        width: 63px;
-        height: 63px;
-    }
-
-    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .hud-label {
+    /* two-line label slot keeps the values aligned across cards */
+    .hud-label {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 2.7em;
         font-size: 10px;
-        letter-spacing: 0.4px;
+        letter-spacing: 0.5px;
         line-height: 1.35;
-    }
-
-    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .hud-val {
-        font-size: clamp(18px, 5vw, 24px);
-        line-height: 1.25;
         overflow-wrap: anywhere;
     }
 
-    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .hud-sub {
-        font-size: 10px;
-        line-height: 1.35;
+    .hud-val {
+        margin-top: 6px;
+        font-size: clamp(20px, 6.2vw, 26px);
+        line-height: 1.2;
+        overflow-wrap: anywhere;
     }
 
-    /* NH52 and GPS metric rows use two readable columns on narrow screens. */
-    [data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]) {
+    .hud-unit { font-size: 11px; margin-left: 4px; }
+
+    .hud-sub {
+        margin-top: 6px;
+        font-size: 10px;
+        line-height: 1.35;
+        overflow-wrap: anywhere;
+    }
+
+    .hud-bar { margin: auto 10px 0 10px; }
+    .hud-val + .hud-sub + .hud-bar { margin-top: 8px; }
+
+    /* speedometer: gauge on the left, label + source on the right */
+    .hud-card.speedometer-card {
+        height: auto;
+        min-height: 0;
+        display: grid;
+        grid-template-columns: 92px auto;
+        grid-template-areas:
+            "gauge label"
+            "gauge sub";
+        column-gap: 18px;
+        row-gap: 2px;
+        align-items: center;
+        justify-content: center;
+        text-align: left;
+        padding: 12px 18px;
+    }
+
+    .speedometer-card .hud-label {
+        grid-area: label;
+        align-self: end;
+        justify-content: flex-start;
+        min-height: 0;
+        font-size: 11px;
+    }
+
+    .speedometer-card .hud-sub {
+        grid-area: sub;
+        align-self: start;
+        margin-top: 0;
+        font-size: 11px;
+    }
+
+    .speedometer-gauge {
+        grid-area: gauge;
+        width: 88px;
+        height: 88px;
+        flex: none;
+        margin: 0;
+    }
+
+    .speedometer-center { width: 68px; height: 68px; }
+
+    /* ---------- metric rows (NH52 + GPS): two columns, odd one spans ---------- */
+
+    [data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]):not(:has(.rs-ws-anchor)) {
         display: grid !important;
         grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
         gap: 10px !important;
     }
 
-    [data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]) > [data-testid="column"] {
+    [data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]):not(:has(.rs-ws-anchor)) > * {
         width: auto !important;
         min-width: 0 !important;
         flex: none !important;
         padding: 0 !important;
     }
 
+    [data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]):not(:has(.rs-ws-anchor)) > *:last-child:nth-child(odd) {
+        grid-column: 1 / -1;
+    }
+
+    [data-testid="stMetric"] { padding: 12px 14px; }
+    /* Streamlit truncates metric labels with "..."; let them wrap on phones */
+    [data-testid="stMetricLabel"],
+    [data-testid="stMetricLabel"] * {
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
+        overflow-wrap: anywhere;
+    }
     [data-testid="stMetricValue"] { font-size: 1.35rem !important; }
+
+    /* ---------- alert boxes ---------- */
+
+    .rs-box {
+        gap: 12px;
+        padding: 12px 14px;
+        margin: 10px 0;
+        border-radius: 12px;
+        font-size: 13.5px;
+        line-height: 1.5;
+        overflow-wrap: anywhere;
+    }
+
+    .rs-box .rs-ico { font-size: 20px; flex: 0 0 auto; }
+    .rs-box .rs-msg { min-width: 0; }
+
+    /* ---------- AI Vision + Map: stack full width ---------- */
+
+    [data-testid="stHorizontalBlock"]:has(.rs-ws-anchor) {
+        display: flex !important;
+        flex-direction: column !important;
+        flex-wrap: nowrap !important;
+        gap: 1.4rem !important;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(.rs-ws-anchor) > * {
+        width: 100% !important;
+        min-width: 0 !important;
+        flex: none !important;
+    }
+
+    /* ---------- controls: comfortable touch targets ---------- */
+
+    .stButton > button { width: 100%; min-height: 48px; }
+    [data-baseweb="select"] > div { min-height: 46px; }
+
+    [data-testid="stRadio"] label,
+    [data-testid="stCheckbox"] label { min-height: 44px; }
+
+    [data-testid="stFileUploader"] { padding: 10px; }
+
+    [data-testid="stFileUploaderDropzone"] small,
+    [data-testid="stFileUploaderDropzoneInstructions"] span,
+    [data-testid="stFileUploaderDropzoneInstructions"] small {
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
+    }
+
+    /* ---------- map ---------- */
+
+    iframe[title*="folium"] { max-width: 100%; }
+
+    /* ---------- event list + footer ---------- */
+
+    .rs-event {
+        gap: 10px;
+        padding: 10px 12px;
+        font-size: 14px;
+    }
+
+    .rs-footer .t1 { font-size: 12px; }
+    .rs-footer .t2,
+    .rs-footer .t3 { overflow-wrap: anywhere; }
 }
 
+/* very small phones (<= 360px wide) */
+@media (max-width: 360px) {
+    [data-testid="stMainBlockContainer"],
+    .block-container { padding-left: 0.6rem !important; padding-right: 0.6rem !important; }
+
+    .rs-hero { padding: 14px 12px; }
+    .rs-logo { width: 46px; height: 46px; }
+    .rs-title { font-size: clamp(1rem, 5.6vw, 1.3rem); }
+    .rs-chips span { font-size: 10px; padding: 4px 8px; }
+
+    .hud-card { padding: 10px 6px 12px; }
+    .hud-card.speedometer-card { padding: 12px 12px; column-gap: 12px; }
+    .hud-val { font-size: clamp(18px, 6vw, 22px); }
+}
 
 </style>
 """
@@ -1232,8 +1412,8 @@ st.markdown(
         f"""
         <div class="rs-hero">
             <div class="rs-hero-left">
-                <div>{logo_svg("hero", 76)}</div>
-                <div>
+                <div class="rs-hero-logo">{logo_svg("hero", 76)}</div>
+                <div class="rs-hero-text">
                     <div class="rs-title">RoadSense-AI</div>
             <div class="rs-tagline">{ui_text("AI-powered rural road safety and hazard intelligence", "AI से ग्रामीण सड़कों की सुरक्षा और खतरों की जानकारी")}</div>
                     <div class="rs-chips">
@@ -1821,7 +2001,7 @@ left_col, right_col = st.columns(
 with left_col:
 
     st.markdown(
-        f'<div class="section-heading">{ui_text("📷 AI Vision Monitoring", "📷 AI कैमरा निगरानी")}</div>',
+        f'<div class="section-heading rs-ws-anchor">{ui_text("📷 AI Vision Monitoring", "📷 AI कैमरा निगरानी")}</div>',
         unsafe_allow_html=True
     )
 
