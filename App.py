@@ -862,6 +862,153 @@ body, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
     background: #00E5FF !important;
 }
 
+/* ---------- RESPONSIVE PHONE LAYOUT ---------- */
+
+@media (max-width: 700px) {
+    [data-testid="stMainBlockContainer"],
+    .block-container {
+        padding: 0.65rem 0.75rem 1rem !important;
+    }
+
+    .rs-hero {
+        align-items: flex-start;
+        gap: 14px;
+        padding: 18px 16px;
+        margin-bottom: 16px;
+        border-radius: 18px;
+    }
+
+    .rs-hero-left {
+        align-items: center;
+        gap: 12px;
+        width: 100%;
+        min-width: 0;
+    }
+
+    .rs-hero-left > div:first-child { flex: 0 0 auto; }
+    .rs-hero-left > div:last-child { min-width: 0; }
+    .rs-logo { width: 52px; height: 52px; }
+
+    .rs-title {
+        font-size: clamp(1.25rem, 6vw, 1.7rem);
+        letter-spacing: 0.5px;
+        line-height: 1.15;
+        overflow-wrap: anywhere;
+    }
+
+    .rs-tagline {
+        font-size: 0.88rem;
+        line-height: 1.45;
+    }
+
+    .rs-chips { gap: 6px; margin-top: 9px; }
+    .rs-chips span {
+        max-width: 100%;
+        padding: 5px 9px;
+        font-size: 10px;
+        line-height: 1.35;
+        text-align: center;
+        white-space: normal;
+    }
+
+    .rs-status {
+        align-self: flex-start;
+        padding: 7px 12px;
+        font-size: 10px;
+        letter-spacing: 0.35px;
+    }
+
+    .section-heading {
+        font-family: 'Inter', sans-serif;
+        font-size: 1rem;
+        line-height: 1.4;
+        letter-spacing: 0;
+        overflow-wrap: anywhere;
+    }
+
+    .section-description {
+        font-size: 0.84rem;
+        line-height: 1.45;
+    }
+
+    /* Keep the five desktop telemetry cards in a compact mobile grid. */
+    [data-testid="stHorizontalBlock"]:has(.speedometer-card) {
+        display: grid !important;
+        grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+        align-items: stretch !important;
+        gap: 10px !important;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(.speedometer-card) > [data-testid="column"] {
+        width: auto !important;
+        min-width: 0 !important;
+        flex: none !important;
+        padding: 0 !important;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(.speedometer-card) > [data-testid="column"]:first-child {
+        grid-column: 1 / -1;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .hud-card {
+        height: 158px;
+        min-height: 158px;
+        padding: 12px 9px;
+        border-radius: 15px;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .speedometer-card {
+        height: 148px;
+        min-height: 148px;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .speedometer-gauge {
+        width: 82px;
+        height: 82px;
+        flex-basis: 82px;
+        margin-top: 3px;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .speedometer-center {
+        width: 63px;
+        height: 63px;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .hud-label {
+        font-size: 10px;
+        letter-spacing: 0.4px;
+        line-height: 1.35;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .hud-val {
+        font-size: clamp(18px, 5vw, 24px);
+        line-height: 1.25;
+        overflow-wrap: anywhere;
+    }
+
+    [data-testid="stHorizontalBlock"]:has(.speedometer-card) .hud-sub {
+        font-size: 10px;
+        line-height: 1.35;
+    }
+
+    /* NH52 and GPS metric rows use two readable columns on narrow screens. */
+    [data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]) {
+        display: grid !important;
+        grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+        gap: 10px !important;
+    }
+
+    [data-testid="stHorizontalBlock"]:has([data-testid="stMetric"]) > [data-testid="column"] {
+        width: auto !important;
+        min-width: 0 !important;
+        flex: none !important;
+        padding: 0 !important;
+    }
+
+    [data-testid="stMetricValue"] { font-size: 1.35rem !important; }
+}
+
+
 </style>
 """
 
