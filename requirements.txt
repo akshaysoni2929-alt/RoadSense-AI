@@ -1,0 +1,10 @@
+
+streamlit>=1.37
+opencv-python>=4.8
+ultralytics>=8.2
+osmnx>=2.0
+shapely>=2.0
+geopandas>=1.0
+pandas>=2.0
+folium>=0.16
+streamlit-folium>=0.22

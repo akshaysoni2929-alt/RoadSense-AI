@@ -1,0 +1,165 @@
+
+<body style="margin:0;font:13px sans-serif;color:#888">
+<div id="gps-status">📡 Starting GPS...</div>
+
+<script>
+const statusBox = document.getElementById("gps-status");
+
+const send = (type, data) => {
+    parent.postMessage({
+        isStreamlitMessage: true,
+        type,
+        ...data
+    }, "*");
+};
+
+const val = (value) => {
+    send("streamlit:setComponentValue", {
+        value,
+        dataType: "json"
+    });
+};
+
+send("streamlit:componentReady", { apiVersion: 1 });
+send("streamlit:setFrameHeight", { height: 28 });
+
+let watchId = null;
+let lostTimer = null;
+let lastSent = 0;
+let stopped = false;
+let lastError = "";
+
+function reportError(message, code) {
+    if (stopped) return;
+
+    statusBox.textContent = "⚠️ " + message;
+
+    if (lastError !== message) {
+        lastError = message;
+        val({
+            error: message,
+            error_code: code,
+            ts: Date.now()
+        });
+    }
+}
+
+function resetLostTimer() {
+    clearTimeout(lostTimer);
+
+    lostTimer = setTimeout(() => {
+        reportError(
+            "GPS signal lost. Waiting for location...",
+            "SIGNAL_LOST"
+        );
+    }, 12000);
+}
+
+function handleSuccess(position) {
+    if (stopped) return;
+
+    resetLostTimer();
+
+    const c = position.coords;
+
+    const lat = Number(c.latitude);
+    const lon = Number(c.longitude);
+    const acc = Number(c.accuracy);
+
+    if (
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lon) ||
+        !Number.isFinite(acc) ||
+        acc <= 0 ||
+        lat < -90 || lat > 90 ||
+        lon < -180 || lon > 180
+    ) {
+        reportError(
+            "GPS returned invalid location data.",
+            "INVALID_DATA"
+        );
+        return;
+    }
+
+    if (Date.now() - lastSent < 3000) return;
+
+    lastSent = Date.now();
+    lastError = "";
+
+    statusBox.textContent =
+        "📡 GPS Connected · Accuracy " +
+        Math.round(acc) + " m";
+
+    val({
+        lat: lat,
+        lon: lon,
+        acc: acc,
+        speed: c.speed,
+        heading: c.heading,
+        ts: position.timestamp || Date.now()
+    });
+}
+
+function handleError(error) {
+    if (stopped) return;
+
+    const messages = {
+        1: [
+            "Location permission denied. Allow GPS access in browser settings.",
+            "PERMISSION_DENIED"
+        ],
+        2: [
+            "GPS location is currently unavailable. Check device location settings.",
+            "POSITION_UNAVAILABLE"
+        ],
+        3: [
+            "GPS request timed out. Waiting for another location update.",
+            "TIMEOUT"
+        ]
+    };
+
+    const result = messages[error.code] || [
+        "Unknown GPS error.",
+        "UNKNOWN"
+    ];
+
+    reportError(result[0], result[1]);
+}
+
+function stopGPS() {
+    stopped = true;
+
+    if (watchId !== null) {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+    }
+
+    clearTimeout(lostTimer);
+}
+
+if (!window.isSecureContext) {
+    reportError(
+        "GPS requires HTTPS or localhost.",
+        "INSECURE_CONTEXT"
+    );
+} else if (!navigator.geolocation) {
+    reportError(
+        "Geolocation is not supported by this browser.",
+        "UNSUPPORTED"
+    );
+} else {
+    watchId = navigator.geolocation.watchPosition(
+        handleSuccess,
+        handleError,
+        {
+            enableHighAccuracy: true,
+            maximumAge: 0,
+            timeout: 15000
+        }
+    );
+}
+
+window.addEventListener("pagehide", stopGPS);
+window.addEventListener("beforeunload", stopGPS);
+</script>
+</body>

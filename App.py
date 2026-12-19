@@ -1,0 +1,2214 @@
+import streamlit as st
+import time
+import streamlit.components.v1 as components
+import cv2
+import hashlib
+import tempfile
+import folium
+import json
+import os
+import math
+import pandas as pd
+from osm_engine import CSV_FILE
+import html as htmllib
+
+from streamlit_folium import st_folium
+from speed_engine import (
+    calculate_turn_radius,
+    calculate_safe_speed_and_physics
+)
+from vision_engine import (
+    get_yolo_model,
+    get_voice_alert_text,
+    process_video_frame
+)
+from alert_coordinator import (
+    clear_pending_alerts,
+    dispatch_next_alert,
+    enqueue_alert,
+    generate_road_risk_event,
+)
+
+# =========================================================
+# 1. PAGE CONFIGURATION
+# =========================================================
+
+st.set_page_config(
+    page_title="RoadSense-AI | Road Safety Intelligence",
+    page_icon="🛣️",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# =========================================================
+# 2. SESSION STATE
+# =========================================================
+
+if "live_pins" not in st.session_state:
+    st.session_state.live_pins = [
+        {
+            "lat": 22.6350,
+            "lon": 75.8100,
+            "desc": "Demo: Blind Turn | Safe Limit: 35 km/h",
+            "color": "red"
+        },
+        {
+            "lat": 22.6180,
+            "lon": 75.7950,
+            "desc": "Demo: Speed Breaker & Potholes",
+            "color": "orange"
+        },
+        {
+            "lat": 22.6420,
+            "lon": 75.8220,
+            "desc": "Demo: Village Crossing Zone",
+            "color": "blue"
+        }
+    ]
+
+if "video_events" not in st.session_state:
+    st.session_state.video_events = []
+
+if "last_voice_alerts" not in st.session_state:
+    st.session_state.last_voice_alerts = {}
+
+if "processed_video_id" not in st.session_state:
+    st.session_state.processed_video_id = None
+
+if "last_browser_speech_at" not in st.session_state:
+    st.session_state.last_browser_speech_at = 0.0
+
+# =========================================================
+# 3. UI HELPERS (HTML builders, logo, alert boxes)
+# =========================================================
+
+def _h(s):
+    """Collapse multi-line HTML into one line so Markdown never
+    mistakes indented HTML for a code block."""
+    return " ".join(line.strip() for line in s.splitlines() if line.strip())
+
+
+def esc(x):
+    return htmllib.escape(str(x))
+
+
+def box(kind, text, icon=""):
+    """Custom alert box. kind: danger | ok | info | warn.
+    Colours are set explicitly per theme, so text is always visible."""
+    return _h(
+        f"""
+        <div class="rs-box rs-{kind}">
+            <span class="rs-ico">{icon}</span>
+            <span class="rs-msg">{text}</span>
+        </div>
+        """
+    )
+
+
+def show(target, kind, text, icon=""):
+    """Render a custom box in st / st.empty() / any container."""
+    target.markdown(box(kind, text, icon), unsafe_allow_html=True)
+
+
+def logo_svg(uid, size=56):
+    """Inline SVG logo: road in perspective with radar arcs."""
+    return _h(
+        f"""
+        <svg class="rs-logo" width="{size}" height="{size}" viewBox="0 0 64 64"
+             xmlns="http://www.w3.org/2000/svg" aria-label="RoadSense-AI logo">
+            <defs>
+                <linearGradient id="rsg{uid}" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0" stop-color="#00E5FF"/>
+                    <stop offset="1" stop-color="#7C4DFF"/>
+                </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="60" height="60" rx="16"
+                  fill="rgba(0,229,255,0.08)" stroke="url(#rsg{uid})" stroke-width="2"/>
+            <path d="M20 54 L30 28 H34 L44 54 Z" fill="rgba(0,229,255,0.10)"
+                  stroke="url(#rsg{uid})" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M32 50 V45 M32 41 V36 M32 32 V30" stroke="#00E5FF"
+                  stroke-width="2.4" stroke-linecap="round"/>
+            <path d="M16 22 Q32 6 48 22" fill="none" stroke="url(#rsg{uid})"
+                  stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M22 25 Q32 15 42 25" fill="none" stroke="url(#rsg{uid})"
+                  stroke-width="2.2" stroke-linecap="round" opacity="0.75"/>
+            <circle cx="32" cy="22" r="2" fill="#00E5FF"/>
+        </svg>
+        """
+    )
+
+
+def hud_card(label, value, unit, sub, tone="", bar=None):
+    unit_html = f'<span class="hud-unit">{unit}</span>' if unit else ""
+    bar_html = (
+        f'<div class="hud-bar"><span class="{tone}" style="width:{bar}%"></span></div>'
+        if bar is not None else ""
+    )
+    return _h(
+        f"""
+        <div class="hud-card" tabindex="0">
+            <div class="hud-label">{label}</div>
+            <div class="hud-val {tone}">{value}{unit_html}</div>
+            <div class="hud-sub">{sub}</div>
+            {bar_html}
+        </div>
+        """
+    )
+
+# =========================================================
+# 4. THEME SELECTION
+# =========================================================
+
+st.sidebar.markdown(
+    _h(
+        f"""
+        <div class="brand-area">
+            <div class="brand-icon">{logo_svg("sb", 46)}</div>
+            <div>
+                <div class="brand-title">RoadSense-AI</div>
+                <div class="brand-subtitle">Road intelligence system</div>
+            </div>
+        </div>
+        """
+    ),
+    unsafe_allow_html=True
+)
+
+st.sidebar.markdown("---")
+
+st.sidebar.markdown("### 🎨 Appearance")
+
+theme_choice = st.sidebar.radio(
+    "Select Dashboard Theme",
+    ["🌙 Dark Cockpit", "☀️ Light Mode"],
+    index=0,
+    horizontal=False
+)
+
+is_dark = theme_choice == "🌙 Dark Cockpit"
+
+# Carto dark_matter now needs an API key ("API KEY REQUIRED" watermark),
+# so both themes use free OpenStreetMap tiles. Dark mode is achieved
+# with a CSS filter injected inside the map itself (see section 14).
+map_style = "OpenStreetMap"
+
+THEMES = {
+    "dark": {
+        "APP_BG": "#050B16",
+        "SIDEBAR_BG": "#070F1D",
+        "PANEL_BG": "#0A1628",
+        "CARD_BG": "rgba(14,28,52,0.82)",
+        "TEXT": "#E6F1FF",
+        "MUTED": "#8FA8C8",
+        "BORDER": "rgba(0,229,255,0.24)",
+        "BORDER_STRONG": "rgba(0,229,255,0.55)",
+        "INPUT_BG": "#0E1C34",
+        "MENU_BG": "#0E1C34",
+        "NEON": "#00E5FF",
+        "NEON2": "#7C4DFF",
+        "NEON_SOFT": "rgba(0,229,255,0.12)",
+        "NEON2_SOFT": "rgba(124,77,255,0.14)",
+        "GOOD": "#00FF9D",
+        "WARN": "#FFB020",
+        "DANGER": "#FF3D71",
+        "GLOW": "0 0 22px rgba(0,229,255,0.40)",
+        "DANGER_BG": "rgba(255,61,113,0.14)",
+        "DANGER_TEXT": "#FFD9E2",
+        "OK_BG": "rgba(0,255,157,0.10)",
+        "OK_TEXT": "#C8FFE9",
+        "INFO_BG": "rgba(0,229,255,0.10)",
+        "INFO_TEXT": "#CFF7FF",
+        "WARN_BG": "rgba(255,176,32,0.13)",
+        "WARN_TEXT": "#FFE9BF",
+        "MAP_FILTER": "invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%) saturate(0.75)",
+        "MAP_UI_BG": "#0E1C34",
+        "MAP_UI_TEXT": "#E6F1FF",
+    },
+    "light": {
+        "APP_BG": "#EFF5FF",
+        "SIDEBAR_BG": "#FFFFFF",
+        "PANEL_BG": "#FFFFFF",
+        "CARD_BG": "rgba(255,255,255,0.95)",
+        "TEXT": "#0B1B33",
+        "MUTED": "#51637F",
+        "BORDER": "rgba(0,119,255,0.24)",
+        "BORDER_STRONG": "rgba(0,119,255,0.60)",
+        "INPUT_BG": "#FFFFFF",
+        "MENU_BG": "#FFFFFF",
+        "NEON": "#0077FF",
+        "NEON2": "#6D28D9",
+        "NEON_SOFT": "rgba(0,119,255,0.10)",
+        "NEON2_SOFT": "rgba(109,40,217,0.10)",
+        "GOOD": "#0A9F6B",
+        "WARN": "#B45309",
+        "DANGER": "#D61F4F",
+        "GLOW": "0 6px 22px rgba(0,119,255,0.28)",
+        "DANGER_BG": "#FFE9EE",
+        "DANGER_TEXT": "#7A0A26",
+        "OK_BG": "#E3F8EF",
+        "OK_TEXT": "#065F3F",
+        "INFO_BG": "#E6F1FF",
+        "INFO_TEXT": "#0B3A78",
+        "WARN_BG": "#FFF4E0",
+        "WARN_TEXT": "#7A4306",
+        "MAP_FILTER": "none",
+        "MAP_UI_BG": "#FFFFFF",
+        "MAP_UI_TEXT": "#0B1B33",
+    },
+}
+
+T = THEMES["dark" if is_dark else "light"]
+
+# =========================================================
+# 5. COMPLETE UI STYLING
+# =========================================================
+
+css = """
+<style>
+
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;800&family=Inter:wght@400;500;600;700&display=swap');
+
+:root {
+    --app-bg: __APP_BG__;
+    --sidebar-bg: __SIDEBAR_BG__;
+    --panel-bg: __PANEL_BG__;
+    --card-bg: __CARD_BG__;
+    --text: __TEXT__;
+    --muted: __MUTED__;
+    --border: __BORDER__;
+    --border-strong: __BORDER_STRONG__;
+    --input-bg: __INPUT_BG__;
+    --menu-bg: __MENU_BG__;
+    --neon: __NEON__;
+    --neon2: __NEON2__;
+    --neon-soft: __NEON_SOFT__;
+    --neon2-soft: __NEON2_SOFT__;
+    --good: __GOOD__;
+    --warn: __WARN__;
+    --danger: __DANGER__;
+    --glow: __GLOW__;
+    --danger-bg: __DANGER_BG__;
+    --danger-text: __DANGER_TEXT__;
+    --ok-bg: __OK_BG__;
+    --ok-text: __OK_TEXT__;
+    --info-bg: __INFO_BG__;
+    --info-text: __INFO_TEXT__;
+    --warn-bg: __WARN_BG__;
+    --warn-text: __WARN_TEXT__;
+}
+
+html, body, [class*="css"] {
+    font-family: 'Inter', sans-serif;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.stApp {
+    background:
+        radial-gradient(900px 420px at 8% -8%, var(--neon-soft), transparent 60%),
+        radial-gradient(800px 420px at 100% 0%, var(--neon2-soft), transparent 60%),
+        var(--app-bg);
+    color: var(--text);
+}
+
+[data-testid="stMain"] { background: transparent; }
+
+/* ---------- LAYOUT ---------- */
+
+[data-testid="stMainBlockContainer"],
+.block-container {
+    padding-top: 0.8rem !important;
+    padding-bottom: 1.2rem !important;
+    max-width: 1500px;
+}
+
+header[data-testid="stHeader"] { background: transparent; }
+
+header[data-testid="stHeader"] *,
+[data-testid="stToolbar"] *,
+[data-testid="stSidebarCollapseButton"] *,
+[data-testid="stExpandSidebarButton"] * {
+    color: var(--text) !important;
+}
+
+hr {
+    border: none !important;
+    height: 1px !important;
+    background: linear-gradient(90deg, transparent, var(--border-strong), transparent) !important;
+    opacity: 0.7;
+}
+
+/* ---------- TEXT (visible in both themes) ---------- */
+
+.stApp h1, .stApp h2, .stApp h3, .stApp h4,
+[data-testid="stMarkdownContainer"] p,
+[data-testid="stMarkdownContainer"] li,
+[data-testid="stWidgetLabel"] p,
+[data-testid="stWidgetLabel"] label,
+[data-testid="stRadio"] label p,
+[data-testid="stCheckbox"] label p,
+[data-testid="stCheckbox"] label span {
+    color: var(--text) !important;
+}
+
+[data-testid="stCaptionContainer"],
+[data-testid="stCaptionContainer"] * {
+    color: var(--muted) !important;
+}
+
+/* ---------- SIDEBAR ---------- */
+
+[data-testid="stSidebar"],
+[data-testid="stSidebar"] > div:first-child {
+    background: var(--sidebar-bg) !important;
+}
+
+[data-testid="stSidebar"] {
+    border-right: 1px solid var(--border);
+    box-shadow: 4px 0 24px rgba(0,0,0,0.10);
+}
+
+[data-testid="stSidebar"] h3 {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    padding-left: 10px;
+    border-left: 3px solid var(--neon);
+}
+
+.brand-area {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 2px 10px 2px;
+}
+
+.brand-icon { line-height: 0; }
+
+.brand-title {
+    font-family: 'Orbitron', sans-serif;
+    font-size: 19px;
+    font-weight: 800;
+    letter-spacing: 0.5px;
+    background: linear-gradient(90deg, var(--neon), var(--neon2));
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+}
+
+.brand-subtitle {
+    color: var(--muted);
+    font-size: 11px;
+    letter-spacing: 0.6px;
+    margin-top: 3px;
+}
+
+.rs-logo { filter: drop-shadow(0 0 8px var(--neon-soft)) drop-shadow(0 0 6px var(--neon)); }
+
+/* ---------- SELECT / INPUTS / MENUS ---------- */
+
+[data-baseweb="select"] > div {
+    background: var(--input-bg) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 10px !important;
+    transition: all .2s ease;
+}
+
+[data-baseweb="select"] > div:hover,
+[data-baseweb="select"] > div:focus-within {
+    border-color: var(--neon) !important;
+    box-shadow: var(--glow);
+}
+
+[data-baseweb="select"] * { color: var(--text) !important; }
+[data-baseweb="select"] svg { fill: var(--neon) !important; }
+
+input, textarea {
+    background: var(--input-bg) !important;
+    color: var(--text) !important;
+}
+
+[data-baseweb="popover"],
+[data-baseweb="menu"],
+[role="listbox"] {
+    background: var(--menu-bg) !important;
+    border: 1px solid var(--border) !important;
+}
+
+[data-baseweb="popover"] *,
+[data-baseweb="menu"] *,
+[role="listbox"] * { color: var(--text) !important; }
+
+[role="option"] { background: var(--menu-bg) !important; }
+[role="option"]:hover,
+[role="option"][aria-selected="true"] { background: var(--neon-soft) !important; }
+
+/* ---------- SLIDER / CHECKBOX / RADIO ---------- */
+
+[data-testid="stSliderThumbValue"] { color: var(--neon) !important; font-weight: 700; }
+[data-testid="stTickBarMin"], [data-testid="stTickBarMax"] { color: var(--muted) !important; }
+
+[data-testid="stCheckbox"] label,
+[data-testid="stRadio"] label { min-height: 40px; align-items: center; }
+
+/* ---------- HERO ---------- */
+
+.rs-hero {
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 18px;
+    padding: 26px 32px;
+    margin-bottom: 20px;
+    border-radius: 22px;
+    background: linear-gradient(135deg, var(--card-bg), var(--panel-bg));
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--glow), inset 0 0 40px var(--neon-soft);
+}
+
+.rs-hero::after {
+    content: "";
+    position: absolute;
+    top: 0; left: -40%;
+    width: 40%; height: 100%;
+    background: linear-gradient(90deg, transparent, var(--neon-soft), transparent);
+    animation: rs-scan 5s linear infinite;
+    pointer-events: none;
+}
+
+@keyframes rs-scan { to { left: 120%; } }
+
+.rs-hero-left { display: flex; align-items: center; gap: 20px; position: relative; z-index: 1; }
+
+.rs-title {
+    font-family: 'Orbitron', sans-serif;
+    font-weight: 800;
+    font-size: 2.3rem;
+    letter-spacing: 2px;
+    line-height: 1.1;
+    background: linear-gradient(90deg, var(--neon), var(--neon2));
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    filter: drop-shadow(0 0 10px var(--neon-soft));
+}
+
+.rs-tagline { color: var(--text); font-size: 1rem; font-weight: 500; margin-top: 6px; }
+
+.rs-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+
+.rs-chips span {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--neon);
+    padding: 4px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--neon-soft);
+}
+
+.rs-status {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 18px;
+    border-radius: 999px;
+    border: 1px solid var(--good);
+    color: var(--good);
+    background: var(--ok-bg);
+    font-weight: 700;
+    font-size: 12px;
+    letter-spacing: 0.8px;
+}
+
+.rs-dot {
+    width: 9px; height: 9px;
+    border-radius: 50%;
+    background: var(--good);
+    box-shadow: 0 0 8px var(--good);
+    animation: rs-pulse 1.4s infinite;
+}
+
+@keyframes rs-pulse { 50% { opacity: .3; transform: scale(.7); } }
+
+/* ---------- SECTION HEADINGS ---------- */
+
+.section-heading {
+    font-family: 'Orbitron', sans-serif;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    color: var(--text);
+    margin: 8px 0 4px 0;
+}
+
+.section-description {
+    font-size: 13px;
+    color: var(--muted);
+    margin-bottom: 12px;
+}
+
+/* ---------- TELEMETRY CARDS ---------- */
+
+.hud-card {
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-sizing: border-box;
+    height: 150px;
+    min-height: 150px;
+    padding: 12px 10px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    backdrop-filter: blur(10px);
+    transition: transform .25s ease, border-color .25s ease, box-shadow .25s ease;
+    outline: none;
+    cursor: default;
+}
+
+.hud-card:hover,
+.hud-card:active,
+.hud-card:focus {
+    transform: translateY(-4px);
+    border-color: var(--neon);
+    box-shadow: var(--glow);
+}
+
+.hud-label {
+    font-size: 11px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 1.2px;
+    font-weight: 700;
+}
+
+.hud-val {
+    font-family: 'Orbitron', sans-serif;
+    font-size: 27px;
+    font-weight: 800;
+    color: var(--text);
+    margin-top: 10px;
+}
+
+.hud-unit { font-size: 13px; margin-left: 5px; font-weight: 600; }
+
+.hud-val.danger { color: var(--danger); text-shadow: 0 0 14px var(--danger); }
+.hud-val.neon   { color: var(--neon);   text-shadow: 0 0 14px var(--neon-soft), 0 0 4px var(--neon-soft); }
+.hud-val.good   { color: var(--good);   text-shadow: 0 0 14px var(--good); }
+.hud-val.warn   { color: var(--warn);   text-shadow: 0 0 14px var(--warn); }
+
+.hud-sub { font-size: 11px; color: var(--muted); margin-top: 6px; }
+
+.speedometer-card {
+    align-items: center;
+    padding: 12px 8px;
+}
+
+.speedometer-gauge {
+    width: 88px;
+    height: 88px;
+    flex: 0 0 88px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 5px auto 2px auto;
+    border-radius: 50%;
+}
+
+.speedometer-center {
+    width: 68px;
+    height: 68px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: var(--panel-bg);
+    box-shadow: inset 0 0 12px rgba(0,0,0,0.22);
+}
+
+.speedometer-value {
+    color: var(--text);
+    font-family: 'Orbitron', sans-serif;
+    font-size: 20px;
+    font-weight: 800;
+    line-height: 1.15;
+}
+
+.speedometer-unit {
+    color: var(--neon);
+    font-size: 10px;
+    font-weight: 700;
+    margin-top: 2px;
+}
+
+.speedometer-card .hud-sub {
+    margin-top: 2px;
+}
+
+.hud-bar {
+    height: 5px;
+    border-radius: 99px;
+    background: var(--neon-soft);
+    margin: 10px 14px 0 14px;
+    overflow: hidden;
+}
+
+.hud-bar span { display: block; height: 100%; border-radius: 99px; background: var(--neon); }
+.hud-bar span.danger { background: var(--danger); box-shadow: 0 0 8px var(--danger); }
+.hud-bar span.warn   { background: var(--warn); }
+.hud-bar span.good   { background: var(--good); }
+
+/* ---------- ALERT BOXES (explicit colours, always visible) ---------- */
+
+.rs-box {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 15px 20px;
+    margin: 12px 0;
+    border-radius: 14px;
+    font-size: 14.5px;
+    font-weight: 500;
+    line-height: 1.5;
+}
+
+.rs-box .rs-ico { font-size: 22px; line-height: 1; }
+.rs-box .rs-msg, .rs-box .rs-msg * { color: inherit !important; }
+
+.rs-danger {
+    background: var(--danger-bg);
+    color: var(--danger-text);
+    border: 1px solid var(--danger);
+    box-shadow: 0 0 18px var(--danger-bg);
+    animation: rs-alert-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes rs-alert-pulse {
+    50% { box-shadow: 0 0 26px var(--danger); }
+}
+
+.rs-ok   { background: var(--ok-bg);   color: var(--ok-text);   border: 1px solid var(--good); }
+.rs-info { background: var(--info-bg); color: var(--info-text); border: 1px solid var(--border-strong); }
+.rs-warn { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn); }
+
+/* native alerts fallback */
+[data-testid="stAlert"] {
+    background: var(--info-bg) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 14px;
+}
+[data-testid="stAlert"] * { color: var(--info-text) !important; }
+
+/* ---------- BUTTONS ---------- */
+
+.stButton > button {
+    min-height: 44px;
+    border-radius: 12px;
+    font-weight: 650;
+    border: 1px solid var(--neon);
+    background: var(--neon-soft);
+    color: var(--text) !important;
+    transition: all .2s ease;
+}
+
+.stButton > button *  { color: var(--text) !important; }
+
+.stButton > button:hover,
+.stButton > button:active,
+.stButton > button:focus {
+    background: var(--neon-soft);
+    box-shadow: var(--glow);
+    border-color: var(--neon);
+}
+
+/* ---------- FILE UPLOADER ---------- */
+
+[data-testid="stFileUploader"] {
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 12px;
+}
+
+[data-testid="stFileUploaderDropzone"] {
+    background: var(--input-bg) !important;
+    border: 1.5px dashed var(--neon) !important;
+    border-radius: 12px !important;
+}
+
+[data-testid="stFileUploaderDropzone"] *,
+[data-testid="stFileUploaderFile"] * { color: var(--text) !important; }
+
+[data-testid="stFileUploaderDropzone"] small { color: var(--muted) !important; }
+
+[data-testid="stFileUploaderDropzone"] button {
+    background: transparent !important;
+    color: var(--neon) !important;
+    border: 1px solid var(--neon) !important;
+    border-radius: 10px !important;
+}
+
+[data-testid="stFileUploaderDropzone"] button * { color: var(--neon) !important; }
+
+[data-testid="stFileUploaderDropzone"] button:hover {
+    background: var(--neon-soft) !important;
+    box-shadow: var(--glow);
+}
+
+[data-testid="stTooltipIcon"] svg { color: var(--muted) !important; }
+
+/* ---------- METRIC (Hazard Nodes) ---------- */
+
+[data-testid="stMetric"] {
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    padding: 14px 16px;
+    border-radius: 16px;
+    transition: all .25s ease;
+}
+
+[data-testid="stMetric"]:hover { border-color: var(--neon); box-shadow: var(--glow); }
+
+[data-testid="stMetricLabel"] *,
+[data-testid="stMetricValue"],
+[data-testid="stMetricValue"] * { color: var(--text) !important; }
+
+[data-testid="stMetricValue"] {
+    font-family: 'Orbitron', sans-serif;
+    text-shadow: 0 0 10px var(--neon-soft);
+}
+
+/* ---------- VIDEO / IMAGE / MAP ---------- */
+
+[data-testid="stImage"] img {
+    border-radius: 16px;
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--glow);
+}
+
+iframe[title*="folium"] {
+    border-radius: 16px;
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--glow);
+}
+
+[data-testid="stProgressBar"] { padding-top: 5px; }
+
+/* ---------- EVENT SUMMARY ---------- */
+
+.rs-event {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 16px;
+    margin-bottom: 8px;
+    border-radius: 12px;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--neon);
+    color: var(--text);
+    transition: all .2s ease;
+}
+
+.rs-event:hover { border-color: var(--neon); box-shadow: var(--glow); }
+.rs-event b { color: var(--text); }
+.rs-event .rs-dist { margin-left: auto; color: var(--neon); font-weight: 700; }
+
+/* ---------- FOOTER ---------- */
+
+.rs-footer { text-align: center; padding: 12px 0; }
+.rs-footer .t1 { font-family: 'Orbitron', sans-serif; font-size: 13px; font-weight: 700; color: var(--text); }
+.rs-footer .t2 { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.rs-footer .t3 { font-size: 11px; color: var(--muted); margin-top: 4px; }
+
+/* ---------- SCROLLBAR ---------- */
+
+
+/* ---------- SCROLLBAR ---------- */
+
+html {
+    scrollbar-width: auto;
+    scrollbar-color: #00AFC7 #0A1628;
+}
+
+body, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
+    scrollbar-width: auto !important;
+    scrollbar-color: #00AFC7 #0A1628 !important;
+}
+
+::-webkit-scrollbar {
+    width: 12px !important;
+    height: 12px !important;
+}
+
+::-webkit-scrollbar-thumb {
+    background: #00AFC7 !important;
+    border: 2px solid #0A1628;
+    border-radius: 99px;
+}
+
+::-webkit-scrollbar-track {
+    background: #0A1628 !important;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: #00E5FF !important;
+}
+
+</style>
+"""
+
+for key, value in T.items():
+    css = css.replace(f"__{key}__", value)
+
+st.markdown(css, unsafe_allow_html=True)
+
+# =========================================================
+# 6. AI MODEL
+# =========================================================
+
+@st.cache_resource
+def load_ai():
+    return get_yolo_model()
+
+# =========================================================
+# 7. VOICE ALERT FUNCTION
+# =========================================================
+
+def speak_realtime_browser(text, lang_choice):
+    lang_map = {
+        "Hindi (हिंदी)": "hi-IN",
+        "English": "en-IN",
+        "Marathi (मराठी)": "mr-IN",
+        "Tamil (தமிழ்)": "ta-IN",
+        "Telugu (తెలుగు)": "te-IN"
+    }
+
+    bcp_lang = lang_map.get(lang_choice, "hi-IN")
+
+    safe_text = json.dumps(str(text))
+    safe_lang = json.dumps(bcp_lang)
+
+    js_code = f"""
+    <script>
+        const synth = window.speechSynthesis;
+        if (synth && window.SpeechSynthesisUtterance) {{
+            const message = new SpeechSynthesisUtterance({safe_text});
+            const language = {safe_lang};
+            message.lang = language;
+            message.rate = 1.0;
+
+            const baseLanguage = language.slice(0, 2).toLowerCase();
+            const voice = synth.getVoices().find(
+                item => item.lang.toLowerCase().startsWith(baseLanguage)
+            );
+            if (voice) message.voice = voice;
+            // Queue naturally instead of cancelling/truncating the current sentence.
+            synth.speak(message);
+        }}
+    </script>
+    """
+
+    components.html(js_code, height=0)
+    # =========================================================
+# YOLO DETECTION -> VOICE ALERT CONNECTION
+# =========================================================
+
+def speak_yolo_hazard(close_hazard):
+
+    if not enable_audio:
+        return
+
+    hazard_name = None
+    if close_hazard:
+        hazard_name = display_detection_label(
+            close_hazard.upper()
+        )
+        alert_text = get_voice_alert_text(
+            road_type,
+            display_safe_speed,
+            voice_lang,
+            close_hazard=hazard_name
+        )
+        hazard_key = hazard_name.casefold()
+        priority = 88 if hazard_key in {"person", "pedestrian", "bicycle", "motorcycle"} else 76
+        enqueue_alert(
+            st.session_state,
+            {
+                "key": "vision:" + hazard_key,
+                "priority": priority,
+                "cooldown": 5,
+            },
+            alert_text,
+            voice_lang,
+        )
+    next_alert = dispatch_next_alert(st.session_state)
+    if next_alert:
+        speak_realtime_browser(
+            next_alert["message"],
+            next_alert["language"]
+        )
+        st.session_state.last_browser_speech_at = time.time()
+        if hazard_name and next_alert["key"] == "vision:" + hazard_name.casefold():
+            st.session_state.last_voice_alerts[hazard_name] = time.time()
+
+# =========================================================
+# Language Selection
+# =========================================================
+
+st.sidebar.markdown("---")
+
+voice_lang = st.sidebar.selectbox(
+    "🗣️ Regional Voice Alert / क्षेत्रीय आवाज़ अलर्ट",
+    [
+        "Hindi (हिंदी)",
+        "English",
+        "Marathi (मराठी)",
+        "Tamil (தமிழ்)",
+        "Telugu (తెలుగు)"
+    ]
+)
+
+
+def ui_text(english_text, hindi_text):
+    if voice_lang == "Hindi (हिंदी)":
+        return hindi_text
+    return english_text
+
+
+def display_option(value, hindi_options):
+    if voice_lang == "Hindi (हिंदी)":
+        return hindi_options.get(value, value)
+    return value
+
+
+def display_detection_label(label):
+    if voice_lang != "Hindi (हिंदी)":
+        return label
+
+    hindi_labels = {
+        "PERSON": "व्यक्ति",
+        "BICYCLE": "साइकिल",
+        "CAR": "कार",
+        "MOTORCYCLE": "मोटरसाइकिल",
+        "BUS": "बस",
+        "TRAIN": "ट्रेन",
+        "TRUCK": "ट्रक",
+        "BOAT": "नाव",
+        "TRAFFIC LIGHT": "ट्रैफ़िक लाइट",
+        "FIRE HYDRANT": "फायर हाइड्रेंट",
+        "STOP SIGN": "स्टॉप साइन",
+        "PARKING METER": "पार्किंग मीटर",
+        "BENCH": "बेंच",
+        "BIRD": "पक्षी",
+        "CAT": "बिल्ली",
+        "DOG": "कुत्ता",
+        "HORSE": "घोड़ा",
+        "SHEEP": "भेड़",
+        "COW": "गाय",
+        "ELEPHANT": "हाथी",
+        "BEAR": "भालू",
+        "ZEBRA": "ज़ेब्रा",
+        "GIRAFFE": "जिराफ़",
+        "BACKPACK": "बैग",
+        "UMBRELLA": "छाता",
+        "HANDBAG": "हैंडबैग",
+        "SUITCASE": "सूटकेस",
+        "FRISBEE": "फ्रिस्बी",
+        "SKIS": "स्की",
+        "SNOWBOARD": "स्नोबोर्ड",
+        "SPORTS BALL": "खेल की गेंद",
+        "KITE": "पतंग",
+        "BASEBALL BAT": "बेसबॉल बैट",
+        "BASEBALL GLOVE": "बेसबॉल दस्ताना",
+        "SKATEBOARD": "स्केटबोर्ड",
+        "SURFBOARD": "सर्फ़बोर्ड",
+        "TENNIS RACKET": "टेनिस रैकेट",
+        "BOTTLE": "बोतल",
+        "WINE GLASS": "गिलास",
+        "CUP": "कप",
+        "FORK": "काँटा",
+        "KNIFE": "चाकू",
+        "SPOON": "चम्मच",
+        "BOWL": "कटोरा",
+        "BANANA": "केला",
+        "APPLE": "सेब",
+        "SANDWICH": "सैंडविच",
+        "ORANGE": "संतरा",
+        "BROCCOLI": "ब्रोकली",
+        "CARROT": "गाजर",
+        "HOT DOG": "हॉट डॉग",
+        "PIZZA": "पिज़्ज़ा",
+        "DONUT": "डोनट",
+        "CAKE": "केक",
+        "CHAIR": "कुर्सी",
+        "COUCH": "सोफ़ा",
+        "POTTED PLANT": "गमले का पौधा",
+        "BED": "बिस्तर",
+        "DINING TABLE": "खाने की मेज़",
+        "TOILET": "शौचालय",
+        "TV": "टीवी",
+        "LAPTOP": "लैपटॉप",
+        "MOUSE": "माउस",
+        "REMOTE": "रिमोट",
+        "KEYBOARD": "कीबोर्ड",
+        "CELL PHONE": "मोबाइल फ़ोन",
+        "MICROWAVE": "माइक्रोवेव",
+        "OVEN": "ओवन",
+        "TOASTER": "टोस्टर",
+        "SINK": "सिंक",
+        "REFRIGERATOR": "फ़्रिज",
+        "BOOK": "किताब",
+        "CLOCK": "घड़ी",
+        "VASE": "फूलदान",
+        "SCISSORS": "कैंची",
+        "TEDDY BEAR": "टेडी बियर",
+        "HAIR DRIER": "हेयर ड्रायर",
+        "TOOTHBRUSH": "टूथब्रश",
+    }
+    return hindi_labels.get(str(label).upper(), label)
+
+
+# =========================================================
+# 8. HEADER
+# =========================================================
+
+st.markdown(
+    _h(
+        f"""
+        <div class="rs-hero">
+            <div class="rs-hero-left">
+                <div>{logo_svg("hero", 76)}</div>
+                <div>
+                    <div class="rs-title">RoadSense-AI</div>
+            <div class="rs-tagline">{ui_text("AI-powered rural road safety and hazard intelligence", "AI से ग्रामीण सड़कों की सुरक्षा और खतरों की जानकारी")}</div>
+                    <div class="rs-chips">
+                        <span>{ui_text("Computer Vision", "कैमरे से सड़क की पहचान")}</span>
+                        <span>{ui_text("Physics Engine", "गति और सुरक्षा गणना")}</span>
+                        <span>{ui_text("Intelligent Alerts", "स्मार्ट अलर्ट")}</span>
+                    </div>
+                </div>
+            </div>
+            <div class="rs-status"><span class="rs-dot"></span>{ui_text("PROTOTYPE ONLINE", "प्रोटोटाइप चालू है")}</div>
+        </div>
+        """
+    ),
+    unsafe_allow_html=True
+)
+
+
+
+# =========================================================
+# 9. SIDEBAR CONTROLS
+# =========================================================
+
+# Dashboard Settings
+st.sidebar.markdown(
+    f"### {ui_text('🎛️ Telemetry & Road Simulator', '🎛️ वाहन और सड़क सिम्युलेटर')}"
+)
+
+enable_audio = st.sidebar.checkbox(
+    ui_text(
+        "🔊 Enable Live Voice Synthesis",
+        "🔊 लाइव आवाज़ अलर्ट चालू करें"
+    ),
+    value=True
+)
+if not enable_audio:
+    clear_pending_alerts(st.session_state, "")
+
+st.sidebar.markdown("---")
+
+# Vehicle Parameters
+st.sidebar.markdown(
+    f"### {ui_text('🚗 Vehicle Parameters', '🚗 वाहन की जानकारी')}"
+)
+
+current_speed = st.sidebar.slider(
+    ui_text("Current Speed (km/h)", "मौजूदा गति (km/h)"),
+    20, 120, 80, 5
+)
+
+base_speed = st.sidebar.selectbox(
+    ui_text(
+        "Highway Base Limit (km/h)",
+        "हाईवे की गति सीमा (km/h)"
+    ),
+    [80, 100, 60],
+    index=0
+)
+
+st.sidebar.markdown("---")
+
+# Road Conditions
+st.sidebar.markdown(
+    f"### {ui_text('🛤️ Road Conditions', '🛤️ सड़क की स्थिति')}"
+)
+
+road_type = st.sidebar.selectbox(
+    ui_text("Upcoming Road Geometry", "आगे सड़क का मोड़"),
+    [
+        "Straight Highway",
+        "Moderate Curve",
+        "Sharp Blind Turn"
+    ],
+    index=2,
+    format_func=lambda value: display_option(value, {
+        "Straight Highway": "सीधा हाईवे",
+        "Moderate Curve": "हल्का मोड़",
+        "Sharp Blind Turn": "तेज़ और अंधा मोड़"
+    })
+)
+
+radius_source = st.sidebar.selectbox(
+    ui_text(
+        "📍 Curve Radius Data Source",
+        "📍 मोड़ की जानकारी का स्रोत"
+    ),
+    [
+        "Simulator Demo",
+        "NH52 OSM Median"
+    ],
+    format_func=lambda value: display_option(value, {
+        "Simulator Demo": "सिम्युलेटर डेटा",
+        "NH52 OSM Median": "NH52 सड़क डेटा"
+    })
+)
+
+weather = st.sidebar.selectbox(
+    ui_text("Weather & Friction", "मौसम और सड़क की पकड़"),
+    [
+        "Clear Day",
+        "Night / Dense Fog / Rain"
+    ],
+    index=0,
+    format_func=lambda value: display_option(value, {
+        "Clear Day": "साफ मौसम",
+        "Night / Dense Fog / Rain": "रात / घना कोहरा / बारिश"
+    })
+)
+
+zone = st.sidebar.selectbox(
+    ui_text("Roadside Zone", "सड़क के आसपास का क्षेत्र"),
+    [
+        "Open Highway",
+        "Village / School Cluster"
+    ],
+    index=0,
+    format_func=lambda value: display_option(value, {
+        "Open Highway": "खुला हाईवे",
+        "Village / School Cluster": "गाँव / स्कूल क्षेत्र"
+    })
+)
+
+st.sidebar.markdown("---")
+
+st.sidebar.caption(
+    ui_text(
+        "RoadSense-AI Prototype | Research & Demonstration Use",
+        "RoadSense-AI प्रोटोटाइप | शोध और प्रदर्शन के लिए"
+    )
+)
+
+
+
+
+# =========================================================
+# 10. PHYSICS + OSM INTEGRATION
+# =========================================================
+
+def get_nh52_median_radius():
+
+    if not CSV_FILE.exists():
+        return None
+
+    try:
+        df = pd.read_csv(CSV_FILE)
+
+        if "radius_m" not in df.columns:
+            return None
+
+        values = pd.to_numeric(
+            df["radius_m"],
+            errors="coerce"
+        ).dropna()
+
+        values = values[
+            values.apply(math.isfinite)
+            & (values > 0)
+        ]
+
+        if values.empty:
+            return None
+
+        return round(float(values.median()), 1)
+
+    except Exception as error:
+        print("OSM radius loading error:", error)
+        return None
+
+
+osm_median_radius = get_nh52_median_radius()
+
+
+if radius_source == "NH52 OSM Median":
+
+    if osm_median_radius is not None:
+
+        turn_radius = osm_median_radius
+        radius_source_label = ui_text(
+            "NH52 Study-Area Median",
+            "NH52 क्षेत्र का औसत मोड़"
+        )
+
+    else:
+
+        turn_radius = calculate_turn_radius(road_type)
+        radius_source_label = ui_text(
+            "Simulator Fallback",
+            "सिम्युलेटर वैकल्पिक डेटा"
+        )
+
+        st.warning(
+            ui_text(
+                "NH52 curvature CSV unavailable. "
+                "Using simulator radius instead.",
+                "NH52 की मोड़ वाली CSV फ़ाइल उपलब्ध नहीं है। "
+                "इसके बजाय सिम्युलेटर का डेटा इस्तेमाल हो रहा है।"
+            )
+        )
+
+else:
+
+    turn_radius = calculate_turn_radius(road_type)
+    radius_source_label = ui_text(
+        "Simulator Demo",
+        "सिम्युलेटर डेटा"
+    )
+
+
+safe_speed, stopping_dist, risk_score = (
+    calculate_safe_speed_and_physics(
+        base_speed,
+        turn_radius,
+        weather,
+        zone,
+        current_speed
+    )
+)
+
+is_overspeeding = current_speed > safe_speed
+gps_mode = st.sidebar.toggle(
+    ui_text("📡 GPS MODE (live)", "📡 GPS मोड (लाइव)")
+)
+
+if gps_mode:
+    from live_drive import live_panel
+    live_panel(
+        base_speed,
+        weather,
+        zone,
+        voice_lang,
+        enable_audio,
+        speech_callback=speak_realtime_browser
+    )
+else:
+    st.session_state["gps_telemetry"] = None
+    # =========================================================
+# GPS DATA -> MAIN DASHBOARD CONNECTION
+# =========================================================
+
+gps_data = st.session_state.get("gps_telemetry")
+
+gps_active = (
+    gps_mode
+    and isinstance(gps_data, dict)
+    and time.time() - gps_data.get("timestamp", 0) <= 10
+)
+
+if gps_active:
+    display_speed = gps_data["speed"]
+    display_safe_speed = gps_data["safe_speed"]
+    display_stopping_dist = gps_data["stopping_distance"]
+    display_risk = gps_data["risk"]
+    display_radius = gps_data["curve_radius"]
+
+    display_speed_source = "Live GPS"
+    display_radius_source = "Live GPS + OSM"
+
+else:
+    display_speed = current_speed
+    display_safe_speed = safe_speed
+    display_stopping_dist = stopping_dist
+    display_risk = risk_score
+    display_radius = turn_radius
+
+    display_speed_source = "Simulator Input"
+    display_radius_source = radius_source_label
+
+display_is_overspeeding = display_speed > display_safe_speed
+
+
+
+# =========================================================
+# 11. TELEMETRY DASHBOARD
+# =========================================================
+
+st.markdown(
+    f'<div class="section-heading">{ui_text("📊 Vehicle & Road Telemetry", "📊 वाहन और सड़क की जानकारी")}</div>',
+    unsafe_allow_html=True
+)
+
+st.markdown(
+    f'<div class="section-description">{ui_text("Current simulator readings and calculated road conditions", "सिम्युलेटर की मौजूदा रीडिंग और सड़क की स्थिति")}</div>',
+    unsafe_allow_html=True
+)
+
+# ---------------- SPEEDOMETER CALCULATION ----------------
+
+try:
+    speed_value = float(display_speed)
+    if not math.isfinite(speed_value):
+        speed_value = 0.0
+except (TypeError, ValueError):
+    speed_value = 0.0
+
+GAUGE_MAX = 160
+
+gauge_percent = max(0, min(1, speed_value / GAUGE_MAX))
+
+gauge_color = "#ff4545" if display_is_overspeeding else "#00e5ff"
+
+# ---------------- CURVE RADIUS ----------------
+
+try:
+    radius_value = float(display_radius)
+    radius_valid = math.isfinite(radius_value)
+except (TypeError, ValueError):
+    radius_valid = False
+    radius_value = 0.0
+
+radius_display = round(radius_value, 1) if radius_valid else "—"
+
+radius_label = (
+    "Sharp Curve" if radius_valid and radius_value < 50
+    else display_radius_source if radius_valid
+    else ui_text("No curve detected", "कोई मोड़ नहीं मिला")
+)
+
+# ---------------- TELEMETRY CARDS ----------------
+
+c1, c2, c3, c4, c5 = st.columns(5)
+
+
+with c1:
+    st.markdown(
+        _h(f"""
+        <div class="hud-card speedometer-card" tabindex="0">
+            <div class="hud-label">{ui_text("Vehicle Speed", "वाहन की गति")}</div>
+            <div class="speedometer-gauge" style="background: conic-gradient(from -90deg, {gauge_color} 0deg {gauge_percent * 360}deg, rgba(150,170,190,0.18) {gauge_percent * 360}deg 360deg);">
+                <div class="speedometer-center">
+                    <div class="speedometer-value">{speed_value:.1f}</div>
+                    <div class="speedometer-unit">km/h</div>
+                </div>
+            </div>
+            <div class="hud-sub">{display_speed_source}</div>
+        </div>
+        """),
+        unsafe_allow_html=True
+    )
+
+
+with c2:
+    st.markdown(
+        hud_card(
+            ui_text("Safe Speed", "सुरक्षित गति"),
+            display_safe_speed,
+            "km/h",
+            ui_text("Calculated Limit", "गणना की गई सीमा"),
+            tone="neon"
+        ),
+        unsafe_allow_html=True
+    )
+
+with c3:
+    st.markdown(
+        hud_card(
+            ui_text("Stopping Distance", "रुकने की अनुमानित दूरी"),
+            display_stopping_dist,
+            "m",
+            ui_text("Estimated SSD", "अनुमानित रुकने की दूरी")
+        ),
+        unsafe_allow_html=True
+    )
+
+with c4:
+    st.markdown(
+        hud_card(
+            ui_text("Curve Radius", "मोड़ की त्रिज्या"),
+            radius_display,
+            "m",
+            radius_label
+        ),
+        unsafe_allow_html=True
+    )
+
+with c5:
+    rk_tone = (
+        "danger" if display_risk > 50
+        else "warn" if display_risk > 20
+        else "good"
+    )
+
+    risk_label = (
+        ui_text("HIGH", "ज़्यादा")
+        if display_risk > 50
+        else ui_text("MODERATE", "मध्यम")
+        if display_risk > 20
+        else ui_text("LOW", "कम")
+    )
+
+    risk_bar = max(0, min(100, float(display_risk)))
+
+    st.markdown(
+        hud_card(
+            ui_text("Risk Index", "जोखिम स्तर"),
+            f"{display_risk}%",
+            risk_label,
+            ui_text("Risk Index", "जोखिम स्तर"),
+            tone=rk_tone,
+            bar=risk_bar
+        ),
+        unsafe_allow_html=True
+    )
+
+# =========================================================
+# NH52 REAL ROAD CURVATURE DATA
+# =========================================================
+
+st.markdown("---")
+
+st.markdown(
+    f'<div class="section-heading">{ui_text("🛣️ NH52 Road Geometry Analysis", "🛣️ NH52 सड़क के मोड़ों का विश्लेषण")}</div>',
+    unsafe_allow_html=True
+)
+
+st.markdown(
+    f'<div class="section-description">{ui_text("Actual curvature calculations extracted from OpenStreetMap", "OpenStreetMap से मिले सड़क के मोड़ों की गणना")}</div>',
+    unsafe_allow_html=True
+)
+
+if CSV_FILE.exists():
+
+    try:
+        curvature_df = pd.read_csv(CSV_FILE)
+
+        if not curvature_df.empty:
+
+            radius_values = pd.to_numeric(
+                curvature_df["radius_m"],
+                errors="coerce"
+            )
+
+            radius_values = radius_values[
+                radius_values.notna()
+                & (radius_values != float("inf"))
+                & (radius_values != float("-inf"))
+            ]
+
+            if not radius_values.empty:
+
+                smallest_radius = radius_values.min()
+                median_radius = radius_values.median()
+
+                g1, g2, g3 = st.columns(3)
+
+                with g1:
+                    st.metric(
+                        ui_text("Smallest Extracted Radius", "सबसे छोटा दर्ज मोड़"),
+                        f"{smallest_radius:.2f} m"
+                    )
+
+                with g2:
+                    st.metric(
+                        ui_text("Median Radius", "औसत मोड़"),
+                        f"{median_radius:.2f} m"
+                    )
+
+                with g3:
+                    st.metric(
+                        ui_text("Valid Curvature Points", "सही मोड़ डेटा की संख्या"),
+                        len(radius_values)
+                    )
+
+                with st.expander(ui_text("View Curvature Records", "मोड़ का पूरा डेटा देखें")):
+
+                    st.dataframe(
+                        curvature_df,
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                show(
+                    st,
+                    "ok",
+                    ui_text("NH52 curvature data loaded from local CSV.", "NH52 के मोड़ का डेटा CSV फ़ाइल से लोड हुआ।"),
+                    "✅"
+                )
+
+            else:
+                show(
+                    st,
+                    "warn",
+                    ui_text("No finite curvature values available.", "मोड़ का सही डेटा उपलब्ध नहीं है।"),
+                    "⚠️"
+                )
+
+        else:
+            show(
+                st,
+                "warn",
+                ui_text("Curvature CSV is empty. Run osm_engine.py first.", "Curvature CSV खाली है। पहले osm_engine.py चलाएँ।"),
+                "⚠️"
+            )
+
+    except Exception as error:
+
+        show(
+            st,
+            "danger",
+            ui_text(f"Curvature data error: {esc(error)}", f"मोड़ के डेटा में त्रुटि: {esc(error)}"),
+            "❌"
+        )
+
+else:
+
+    show(
+        st,
+        "warn",
+        ui_text("NH52 curvature CSV not found. Run osm_engine.py first.", "NH52 की curvature CSV नहीं मिली। पहले osm_engine.py चलाएँ।"),
+        "⚠️"
+    )
+
+
+st.markdown("<br>", unsafe_allow_html=True)
+
+# =========================================================
+# 12. OVERSPEEDING ALERT
+# =========================================================
+
+if display_is_overspeeding:
+
+    alert_text = get_voice_alert_text(
+       road_type,
+       display_safe_speed,
+       voice_lang
+    )
+
+    st.markdown(
+        box(
+            "danger",
+            f"<b>{ui_text('OVERSPEEDING ALERT', 'तेज़ गति का अलर्ट')} ({esc(voice_lang)}):</b> {esc(alert_text)}",
+            "🚨"
+        ),
+        unsafe_allow_html=True
+    )
+
+    if enable_audio and not gps_mode:
+        road_event = generate_road_risk_event(
+            safe_speed=display_safe_speed,
+            current_speed=display_speed,
+            risk_score=display_risk,
+            stopping_distance=display_stopping_dist,
+            curve_distance=None,
+            gps_valid=True,
+        )
+        enqueue_alert(
+            st.session_state,
+            road_event,
+            alert_text,
+            voice_lang,
+        )
+        next_alert = dispatch_next_alert(st.session_state)
+        if next_alert:
+            speak_realtime_browser(
+                next_alert["message"],
+                next_alert["language"]
+            )
+            st.session_state.last_browser_speech_at = time.time()
+
+else:
+    st.markdown(
+        box(
+            "ok",
+            ui_text(f"Vehicle speed is within the calculated limit of {safe_speed} km/h.", f"वाहन की गति सुरक्षित सीमा {safe_speed} km/h के अंदर है।"),
+            "✅"
+        ),
+        unsafe_allow_html=True
+    )
+
+# =========================================================
+# 13. MAIN WORKSPACE
+# =========================================================
+
+st.markdown("---")
+
+left_col, right_col = st.columns(
+    [1.35, 1],
+    gap="large"
+)
+
+
+
+# =========================================================
+# 14. AI VISION PANEL
+# =========================================================
+
+with left_col:
+
+    st.markdown(
+        f'<div class="section-heading">{ui_text("📷 AI Vision Monitoring", "📷 AI कैमरा निगरानी")}</div>',
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        f'<div class="section-description">{ui_text("YOLOv8-Nano based road object and hazard detection", "YOLOv8-Nano से सड़क की चीज़ों और खतरों की पहचान")}</div>',
+        unsafe_allow_html=True
+    )
+
+    input_mode = st.radio(
+        ui_text("Select Camera Source", "कैमरा स्रोत चुनें"),
+        [
+            ui_text("📁 Upload Highway Dashcam Video", "📁 हाईवे डैशकैम वीडियो अपलोड करें"),
+            ui_text("🎥 Live Laptop Webcam", "🎥 लैपटॉप वेबकैम चालू करें")
+        ],
+        horizontal=True
+    )
+
+    video_box = st.empty()
+    log_box = st.empty()
+
+    # Use GPS-connected dashboard values
+    vision_speed = display_speed
+    vision_safe_speed = display_safe_speed
+    vision_stopping_dist = display_stopping_dist
+    vision_overspeeding = display_is_overspeeding
+
+    # -----------------------------------------------------
+    # UPLOADED VIDEO MODE
+    # -----------------------------------------------------
+
+    if input_mode == ui_text(
+        "📁 Upload Highway Dashcam Video",
+        "📁 हाईवे डैशकैम वीडियो अपलोड करें"
+    ):
+
+        uploaded_video = st.file_uploader(
+            ui_text(
+                "Upload Rural Road / Highway Video",
+                "ग्रामीण सड़क या हाईवे का वीडियो अपलोड करें"
+            ),
+            type=["mp4", "avi", "mov", "mkv"],
+            help=ui_text(
+                "Supported formats: MP4, AVI, MOV and MKV",
+                "ये फ़ॉर्मैट चलेंगे: MP4, AVI, MOV और MKV"
+            )
+        )
+
+        run_ai = st.checkbox(
+            ui_text("▶️ Start AI Detection", "▶️ AI पहचान शुरू करें"),
+            value=True
+        )
+
+        already_processed = False
+        video_bytes = None
+        video_id = None
+
+        if uploaded_video and not run_ai:
+            # Unchecking the existing control allows an intentional rerun.
+            st.session_state.processed_video_id = None
+
+        elif uploaded_video and run_ai:
+            video_bytes = uploaded_video.getvalue()
+            video_id = hashlib.sha256(video_bytes).hexdigest()
+            already_processed = (
+                st.session_state.processed_video_id == video_id
+            )
+
+        if uploaded_video and run_ai and not already_processed:
+
+            temp_path = None
+            cap = None
+
+            progress = st.progress(0)
+            status_text = st.empty()
+            frame_text = st.empty()
+
+            try:
+                suffix = os.path.splitext(uploaded_video.name)[1]
+
+                with tempfile.NamedTemporaryFile(
+                    delete=False,
+                    suffix=suffix
+                ) as tfile:
+                    tfile.write(video_bytes)
+                    temp_path = tfile.name
+
+                cap = cv2.VideoCapture(temp_path)
+
+                if not cap.isOpened():
+
+                    show(
+                        st, "danger",
+                        ui_text(
+                            "Video could not be opened. Check the file format.",
+                            "वीडियो नहीं खुला। फ़ाइल का फ़ॉर्मैट जाँचें।"
+                        ),
+                        "❌"
+                    )
+
+                else:
+
+                    total_frames = int(
+                        cap.get(cv2.CAP_PROP_FRAME_COUNT)
+                    )
+
+                    show(
+                        status_text, "info",
+                        ui_text(
+                            "Loading AI model...",
+                            "AI मॉडल लोड हो रहा है..."
+                        ),
+                        "⏳"
+                    )
+
+                    model = load_ai()
+
+                    show(
+                        status_text, "info",
+                        ui_text(
+                            "AI detection started...",
+                            "AI पहचान शुरू हो गई है..."
+                        ),
+                        "🧠"
+                    )
+
+                    frame_number = 0
+
+                    while cap.isOpened():
+
+                        ret, frame = cap.read()
+
+                        if not ret:
+                            break
+
+                        processed_rgb, close_hazard, new_events = (
+                            process_video_frame(
+                                frame,
+                                model,
+                                vision_speed,
+                                vision_safe_speed,
+                                vision_stopping_dist,
+                                vision_overspeeding
+                            )
+                        )
+
+                        frame_number += 1
+
+                        video_box.image(
+                            processed_rgb,
+                            channels="RGB",
+                            width="stretch"
+                        )
+
+                        if total_frames > 0:
+
+                            progress_value = min(
+                                frame_number / total_frames,
+                                1.0
+                            )
+
+                            progress.progress(progress_value)
+
+                            frame_text.caption(
+                                ui_text(
+                                    f"Processed {frame_number} / {total_frames} frames",
+                                    f"{frame_number} / {total_frames} फ़्रेम प्रोसेस हुए"
+                                )
+                            )
+
+                        else:
+
+                            frame_text.caption(
+                                ui_text(
+                                    f"Processed frames: {frame_number}",
+                                    f"प्रोसेस हुए फ़्रेम: {frame_number}"
+                                )
+                            )
+
+                        # Save detected events
+                        if new_events:
+
+                            for ev in new_events:
+                                st.session_state.video_events.append(
+                                    {
+                                        "label": ev["label"],
+                                        "dist": ev["dist"]
+                                    }
+                                )
+
+                        # The shared coordinator also drains queued alerts when
+                        # this frame has no new hazard.
+                        speak_yolo_hazard(close_hazard)
+
+                        if close_hazard:
+                            show(
+                                log_box, "warn",
+                                ui_text(
+                                    "AI detected:",
+                                    "AI ने यह पहचाना:"
+                                ) + " " + esc(
+                                    display_detection_label(close_hazard)
+                                ),
+                                "⚠️"
+                            )
+
+                    progress.progress(1.0)
+                    st.session_state.processed_video_id = video_id
+
+                    show(
+                        status_text, "ok",
+                        ui_text(
+                            "Video processing completed.",
+                            "वीडियो प्रोसेसिंग पूरी हुई।"
+                        ),
+                        "✅"
+                    )
+
+                    show(
+                        st, "info",
+                        ui_text(
+                            "Note: Processing runs in the current Streamlit session. Map event locations are estimates, not verified GPS coordinates.",
+                            "ध्यान दें: प्रोसेसिंग इसी Streamlit सेशन में होती है। मैप पर घटना की जगह अनुमानित है, GPS से जाँची हुई नहीं।"
+                        ),
+                        "ℹ️"
+                    )
+
+            except Exception as e:
+
+                show(
+                    st, "danger",
+                    ui_text(
+                        f"Video processing error: {esc(e)}",
+                        f"वीडियो प्रोसेसिंग में त्रुटि: {esc(e)}"
+                    ),
+                    "❌"
+                )
+
+            finally:
+
+                if cap is not None:
+                    cap.release()
+
+                if temp_path and os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+
+        elif uploaded_video and already_processed:
+
+            show(
+                st, "ok",
+                ui_text(
+                    "This video has already been processed. Uncheck and recheck AI Detection to run it again.",
+                    "यह वीडियो प्रोसेस हो चुका है। दोबारा चलाने के लिए AI पहचान को बंद करके फिर चालू करें।"
+                ),
+                "✅"
+            )
+
+        else:
+
+            show(
+                st, "info",
+                ui_text(
+                    "Upload a road video and enable AI Detection to begin analysis.",
+                    "जाँच शुरू करने के लिए सड़क का वीडियो अपलोड करें और AI पहचान चालू करें।"
+                ),
+                "👆"
+            )
+
+    # -----------------------------------------------------
+    # LIVE WEBCAM MODE
+    # -----------------------------------------------------
+
+    else:
+
+        show(
+            st, "info",
+            ui_text(
+                "Webcam mode captures a short analysis session from your laptop camera.",
+                "वेबकैम मोड लैपटॉप कैमरे से थोड़ी देर का वीडियो लेकर जाँच करता है।"
+            ),
+            "🎥"
+        )
+
+        if st.button(
+            ui_text(
+                "🎥 Start Webcam Analysis",
+                "🎥 वेबकैम से जाँच शुरू करें"
+            )
+        ):
+
+            cap = cv2.VideoCapture(0)
+
+            if not cap.isOpened():
+
+                show(
+                    st, "danger",
+                    ui_text(
+                        "Webcam access is unavailable.",
+                        "वेबकैम का उपयोग नहीं हो पा रहा है।"
+                    ),
+                    "❌"
+                )
+
+            else:
+
+                progress = st.progress(0)
+                status_text = st.empty()
+
+                try:
+
+                    model = load_ai()
+
+                    max_frames = 150
+                    processed_count = 0
+
+                    while processed_count < max_frames:
+
+                        ret, frame = cap.read()
+
+                        if not ret:
+                            break
+
+                        processed_rgb, close_hazard, new_events = (
+                            process_video_frame(
+                                frame,
+                                model,
+                                vision_speed,
+                                vision_safe_speed,
+                                vision_stopping_dist,
+                                vision_overspeeding
+                            )
+                        )
+
+                        video_box.image(
+                            processed_rgb,
+                            channels="RGB",
+                            width="stretch"
+                        )
+
+                        # The shared coordinator also drains queued alerts when
+                        # this frame has no new hazard.
+                        speak_yolo_hazard(close_hazard)
+
+                        processed_count += 1
+
+                        progress.progress(
+                            processed_count / max_frames
+                        )
+
+                        show(
+                            status_text, "info",
+                            ui_text(
+                                f"Analyzing webcam frame {processed_count}/{max_frames}",
+                                f"वेबकैम फ़्रेम की जाँच {processed_count}/{max_frames}"
+                            ),
+                            "🧠"
+                        )
+
+                    show(
+                        status_text, "ok",
+                        ui_text(
+                            "Webcam analysis session completed.",
+                            "वेबकैम से जाँच पूरी हुई।"
+                        ),
+                        "✅"
+                    )
+
+                except Exception as e:
+
+                    show(
+                        st, "danger",
+                        ui_text(
+                            f"Webcam error: {esc(e)}",
+                            f"वेबकैम में त्रुटि: {esc(e)}"
+                        ),
+                        "❌"
+                    )
+
+                finally:
+                    cap.release()
+
+
+
+# =========================================================
+# 15. HAZARD MAP
+# =========================================================
+
+with right_col:
+
+    st.markdown(
+        f'<div class="section-heading">{ui_text("🗺️ Road Hazard Map", "🗺️ सड़क के खतरों का मैप")}</div>',
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        f'<div class="section-description">{ui_text("Demo hazard locations and AI-generated event estimates", "डेमो खतरे और AI से पहचानी गई घटनाओं की अनुमानित जगहें")}</div>',
+        unsafe_allow_html=True
+    )
+
+    st.metric(
+        ui_text("Hazard Nodes", "खतरे के स्थान"),
+        len(st.session_state.live_pins)
+    )
+
+    m = folium.Map(
+        location=[22.6243, 75.8021],
+        zoom_start=12,
+        tiles=map_style
+    )
+
+    # st_folium renders inside an iframe, so page CSS cannot reach the
+    # tiles. This style block is injected into the map document itself.
+    map_css = """
+    <style>
+        .leaflet-tile-pane { filter: __MAP_FILTER__; }
+        .leaflet-bar a, .leaflet-bar a:hover {
+            background: __MAP_UI_BG__; color: __MAP_UI_TEXT__;
+            border-color: __BORDER__;
+        }
+        .leaflet-popup-content-wrapper, .leaflet-popup-tip {
+            background: __MAP_UI_BG__; color: __MAP_UI_TEXT__;
+        }
+        .leaflet-tooltip {
+            background: __MAP_UI_BG__; color: __MAP_UI_TEXT__;
+            border: 1px solid __BORDER_STRONG__;
+        }
+        .leaflet-control-attribution {
+            background: __MAP_UI_BG__ !important; color: __MAP_UI_TEXT__ !important;
+            opacity: 0.85;
+        }
+        .leaflet-control-attribution a { color: __NEON__ !important; }
+    </style>
+    """
+
+    for key, value in T.items():
+        map_css = map_css.replace(f"__{key}__", value)
+
+    m.get_root().header.add_child(folium.Element(map_css))
+
+    for p in st.session_state.live_pins:
+
+        pin_description = p["desc"]
+        if voice_lang == "Hindi (हिंदी)":
+            pin_description = {
+                "Demo: Blind Turn | Safe Limit: 35 km/h":
+                    "डेमो: अंधा मोड़ | सुरक्षित सीमा: 35 km/h",
+                "Demo: Speed Breaker & Potholes":
+                    "डेमो: स्पीड ब्रेकर और गड्ढे",
+                "Demo: Village Crossing Zone":
+                    "डेमो: गाँव पार करने का क्षेत्र",
+            }.get(pin_description, pin_description)
+
+        folium.Marker(
+            [p["lat"], p["lon"]],
+            popup=pin_description,
+            tooltip=pin_description,
+            icon=folium.Icon(
+                color=p["color"],
+                icon="exclamation-sign"
+            )
+        ).add_to(m)
+
+    st_folium(
+        m,
+        use_container_width=True,
+        height=430,
+        key="roadsense_hazard_map",
+        returned_objects=[]
+    )
+
+    st.caption(
+        ui_text("📍 Map pins currently use demo or estimated coordinates. Verified live GPS and cloud synchronization are not implemented yet.", "📍 मैप के निशान डेमो या अनुमानित जगहें दिखाते हैं। लाइव GPS से पुष्टि और क्लाउड सिंक अभी उपलब्ध नहीं हैं।")
+    )
+
+# =========================================================
+# 16. EVENT SUMMARY
+# =========================================================
+
+st.markdown("---")
+
+st.markdown(
+    f'<div class="section-heading">{ui_text("📋 Detection Event Summary", "📋 पहचानी गई घटनाओं का सार")}</div>',
+    unsafe_allow_html=True
+)
+
+if st.session_state.video_events:
+
+    st.caption(
+        ui_text(f"Events recorded in this session: {len(st.session_state.video_events)}", f"इस सेशन में दर्ज घटनाएँ: {len(st.session_state.video_events)}")
+    )
+
+    for i, event in enumerate(
+        reversed(st.session_state.video_events[-10:]),
+        start=1
+    ):
+
+        st.markdown(
+            _h(
+                f"""
+                <div class="rs-event">
+                    <span>{i}.</span>
+                    <b>{esc(display_detection_label(event['label']))}</b>
+                    <span class="rs-dist">{esc(event['dist'])} m</span>
+                </div>
+                """
+            ),
+            unsafe_allow_html=True
+        )
+
+else:
+
+    show(
+        st, "info",
+        ui_text("No AI detection events recorded in this session yet.", "इस सेशन में अभी तक AI से कोई घटना नहीं पहचानी गई है।"),
+        "📭"
+    )
+
+# =========================================================
+# 17. FOOTER
+# =========================================================
+
+st.markdown("---")
+
+st.markdown(
+    _h(
+        f"""
+        <div class="rs-footer">
+            <div class="t1">RoadSense-AI</div>
+            <div class="t2">{ui_text("Rural Road Safety & Intelligence Prototype", "ग्रामीण सड़क सुरक्षा और जानकारी का प्रोटोटाइप")}</div>
+            <div class="t3">{ui_text("Research & Demonstration Use | Not a Certified Driving Safety System", "शोध और प्रदर्शन के लिए | यह प्रमाणित ड्राइविंग सुरक्षा सिस्टम नहीं है")}</div>
+        </div>
+        """
+    ),
+    unsafe_allow_html=True
+)
