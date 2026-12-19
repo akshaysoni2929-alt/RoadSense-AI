@@ -608,14 +608,6 @@ def live_panel(base_speed, weather, zone, voice_lang, audio,
         fix_time = timestamp / 1000.0
         age = now - fix_time
 
-        if accuracy > GPS_MAX_ACCURACY_M:
-            reject_gps(
-                text["gps_accuracy"].format(
-                    accuracy=f"{accuracy:g}"
-                )
-            )
-            return
-
         if age < -GPS_FUTURE_TOLERANCE_SECONDS:
             reject_gps(
                 text["gps_future"].format(age=f"{-age:.1f}")
@@ -625,6 +617,36 @@ def live_panel(base_speed, weather, zone, voice_lang, audio,
         if age > GPS_MAX_AGE_SECONDS:
             reject_gps(
                 text["gps_stale"].format(age=f"{age:.1f}")
+            )
+            return
+
+        # A valid location does not require GPS speed. Phones commonly report
+        # coords.speed=None while stationary; keep position availability
+        # separate from the physics telemetry that requires speed.
+        position_received_at = time.time()
+        st.session_state["gps_position"] = {
+            "lat": lat,
+            "lon": lon,
+            "accuracy": accuracy,
+            "fix_timestamp": timestamp,
+            "timestamp": position_received_at,
+            "verified": accuracy <= GPS_MAX_ACCURACY_M,
+        }
+
+        # Fragments refresh this panel only. Rerun the app once per new valid
+        # fix so the map can show a verified position even when speed is null.
+        previous_fix_ts = st.session_state.get(
+            "roadsense_dashboard_fix_ts"
+        )
+        if previous_fix_ts != timestamp:
+            st.session_state["roadsense_dashboard_fix_ts"] = timestamp
+            st.rerun(scope="app")
+
+        if accuracy > GPS_MAX_ACCURACY_M:
+            reject_gps(
+                text["gps_accuracy"].format(
+                    accuracy=f"{accuracy:g}"
+                )
             )
             return
 
@@ -752,16 +774,6 @@ def live_panel(base_speed, weather, zone, voice_lang, audio,
                 ),
                 "timestamp": time.time()
             }
-
-            # A fragment refresh updates this panel only. Trigger one full
-            # app rerun for each genuinely new GPS timestamp so the existing
-            # dashboard cards and downstream vision inputs consume that fix.
-            previous_fix_ts = st.session_state.get(
-                "roadsense_dashboard_fix_ts"
-            )
-            if previous_fix_ts != timestamp:
-                st.session_state["roadsense_dashboard_fix_ts"] = timestamp
-                st.rerun(scope="app")
 
             values = [
                 round(speed),

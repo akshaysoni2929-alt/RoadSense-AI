@@ -1208,19 +1208,31 @@ def speak_realtime_browser(text, lang_choice):
             const language = {safe_lang};
             message.lang = language;
             message.rate = 1.0;
-
             const baseLanguage = language.slice(0, 2).toLowerCase();
-            const voice = synth.getVoices().find(
-                item => item.lang.toLowerCase().startsWith(baseLanguage)
-            );
-            if (voice) message.voice = voice;
-            // Queue naturally instead of cancelling/truncating the current sentence.
-            synth.speak(message);
+            let submitted = false;
+            const submitSpeech = () => {{
+                if (submitted) return;
+                submitted = true;
+                const voices = synth.getVoices();
+                const voice = voices.find(
+                    item => item.lang.toLowerCase().startsWith(baseLanguage)
+                );
+                if (voice) message.voice = voice;
+                // Browser speechSynthesis serializes utterances; never cancel
+                // an existing warning when another event arrives.
+                synth.speak(message);
+            }};
+            if (synth.getVoices().length) {{
+                submitSpeech();
+            }} else {{
+                synth.addEventListener("voiceschanged", submitSpeech, {{once:true}});
+                window.setTimeout(submitSpeech, 700);
+            }}
         }}
     </script>
     """
 
-    components.html(js_code, height=0)
+    components.html(js_code, height=1)
     # =========================================================
 # YOLO DETECTION -> VOICE ALERT CONNECTION
 # =========================================================
@@ -1958,6 +1970,23 @@ else:
         unsafe_allow_html=True
     )
 
+
+@st.fragment(run_every=1)
+def alert_queue_pump():
+    """Drain queued voice alerts even after uploaded-video inference ends."""
+    if not enable_audio:
+        return
+    next_alert = dispatch_next_alert(st.session_state)
+    if next_alert:
+        speak_realtime_browser(
+            next_alert["message"],
+            next_alert["language"]
+        )
+        st.session_state.last_browser_speech_at = time.time()
+
+
+alert_queue_pump()
+
 # =========================================================
 # 13. MAIN WORKSPACE
 # =========================================================
@@ -2435,21 +2464,62 @@ with right_col:
                 )
             )
 
+    gps_position = st.session_state.get("gps_position")
+    gps_position_fresh = (
+        gps_mode
+        and isinstance(gps_position, dict)
+        and 0 <= time.time() - gps_position.get("timestamp", 0) <= 10
+    )
     verified_fix = None
-    if gps_active:
+    weak_gps_accuracy = None
+    if gps_position_fresh:
         try:
-            gps_lat = float(gps_data["lat"])
-            gps_lon = float(gps_data["lon"])
+            gps_lat = float(gps_position["lat"])
+            gps_lon = float(gps_position["lon"])
+            gps_accuracy = float(gps_position["accuracy"])
             if (math.isfinite(gps_lat) and math.isfinite(gps_lon)
+                    and math.isfinite(gps_accuracy)
                     and -90 <= gps_lat <= 90
                     and -180 <= gps_lon <= 180):
-                verified_fix = (gps_lat, gps_lon)
+                if gps_accuracy <= 30 and gps_position.get("verified"):
+                    verified_fix = (gps_lat, gps_lon)
+                elif gps_accuracy > 30:
+                    weak_gps_accuracy = gps_accuracy
         except (KeyError, TypeError, ValueError, OverflowError):
             verified_fix = None
 
+    road_geometry_outside_current_area = False
+    if verified_fix and road_geojson and road_points:
+        current_lat, current_lon = verified_fix
+        nearest_osm_distance_m = min(
+            math.hypot(
+                (point[1] - current_lat) * 111_000,
+                (point[0] - current_lon) * 111_000
+                * math.cos(math.radians(current_lat))
+            )
+            for point in road_points
+        )
+        if nearest_osm_distance_m > 25_000:
+            # Do not make a distant reference road look like the road under
+            # the current vehicle. Keep the GPS marker; leave the OSM overlay
+            # off until geometry is actually near this fix.
+            road_geojson = None
+            road_points = []
+            road_geometry_outside_current_area = True
+
+    if verified_fix:
+        gps_fix_label = ui_text("Available", "उपलब्ध")
+    elif weak_gps_accuracy is not None:
+        gps_fix_label = ui_text(
+            f"Weak · {weak_gps_accuracy:.0f} m",
+            f"कमज़ोर · {weak_gps_accuracy:.0f} m"
+        )
+    else:
+        gps_fix_label = ui_text("Unavailable", "उपलब्ध नहीं")
+
     st.metric(
         ui_text("Verified GPS Fix", "पुष्टि किया गया GPS स्थान"),
-        ui_text("Available", "उपलब्ध") if verified_fix else ui_text("Unavailable", "उपलब्ध नहीं")
+        gps_fix_label
     )
 
     map_points = road_points[:]
@@ -2518,7 +2588,7 @@ with right_col:
                 m.fit_bounds(road_layer.get_bounds(), padding=(18, 18))
 
         if verified_fix:
-            accuracy_radius = float(gps_data.get("gps_accuracy", 0) or 0)
+            accuracy_radius = float(gps_position.get("accuracy", 0) or 0)
             if math.isfinite(accuracy_radius) and accuracy_radius > 0:
                 folium.Circle(
                     [verified_fix[0], verified_fix[1]],
@@ -2555,6 +2625,11 @@ with right_col:
         map_note = ui_text(
             "The line is bundled NH52 geometry from OSM. No validated live GPS fix is currently available; video detections have no map coordinates.",
             "रेखा bundled OSM डेटा की NH52 ज्योमेट्री है। अभी पुष्टि किया गया GPS स्थान उपलब्ध नहीं है; वीडियो पहचान के GPS coordinates नहीं हैं।"
+        )
+    elif road_geometry_outside_current_area:
+        map_note = ui_text(
+            "Verified GPS is shown. The bundled NH52 reference geometry is over 25 km away, so it is not drawn as the current road.",
+            "पुष्टि किया गया GPS स्थान दिखाया गया है। Bundled NH52 reference सड़क 25 km से ज़्यादा दूर है, इसलिए उसे मौजूदा सड़क के रूप में नहीं दिखाया।"
         )
     else:
         map_note = ui_text(
