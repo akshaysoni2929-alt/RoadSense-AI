@@ -2,6 +2,7 @@ import streamlit as st
 import time
 import streamlit.components.v1 as components
 import cv2
+from pathlib import Path
 import hashlib
 import tempfile
 import folium
@@ -9,7 +10,6 @@ import json
 import os
 import math
 import pandas as pd
-from osm_engine import CSV_FILE, GEOJSON_FILE
 import html as htmllib
 
 from speed_engine import (
@@ -27,6 +27,12 @@ from alert_coordinator import (
     enqueue_alert,
     generate_road_risk_event,
 )
+
+# App.py only reads these generated data files. Avoid importing osm_engine
+# here because that also imports the much heavier OSMnx/GeoPandas stack.
+PROJECT_ROOT = Path(__file__).resolve().parent
+CSV_FILE = PROJECT_ROOT / "data" / "osm" / "nh52_curvature.csv"
+GEOJSON_FILE = PROJECT_ROOT / "data" / "osm" / "nh52_segments.geojson"
 
 # =========================================================
 # 1. PAGE CONFIGURATION
@@ -2086,7 +2092,7 @@ with left_col:
 
         run_ai = st.checkbox(
             ui_text("▶️ Start AI Detection", "▶️ AI पहचान शुरू करें"),
-            value=True
+            value=False
         )
 
         already_processed = False

@@ -2,10 +2,13 @@
 import math
 
 import cv2
-from ultralytics import YOLO
 
 
 def get_yolo_model():
+    # Delay PyTorch/Ultralytics initialization until the user actually starts
+    # inference. This keeps app startup and the upload request lightweight.
+    from ultralytics import YOLO
+
     return YOLO("yolov8n.pt")
 
 
