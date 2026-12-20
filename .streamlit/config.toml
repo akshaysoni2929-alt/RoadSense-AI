@@ -1,2 +1,5 @@
 [theme]
 primaryColor = "#00A3FF"
+
+[server]
+maxUploadSize = 200

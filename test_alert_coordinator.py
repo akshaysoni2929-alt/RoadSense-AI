@@ -38,11 +38,17 @@ class AlertCoordinatorTests(unittest.TestCase):
 
     def test_yolo_event_passes_through_queue(self):
         state = {}
-        event = {"key": "vision:person", "priority": 88, "cooldown": 5}
+        event = {
+            "key": "vision:person",
+            "priority": 88,
+            "cooldown": 5,
+            "timestamp_ms": 1250,
+        }
         self.assertTrue(enqueue_alert(state, event, "Person detected", "English", now=100))
         spoken = dispatch_next_alert(state, now=100)
         self.assertEqual(spoken["key"], "vision:person")
         self.assertEqual(spoken["message"], "Person detected")
+        self.assertEqual(spoken["timestamp_ms"], 1250)
 
     def test_simultaneous_events_dispatch_by_priority_without_dropping_high(self):
         state = {}
@@ -75,6 +81,41 @@ class AlertCoordinatorTests(unittest.TestCase):
         self.assertIsNone(dispatch_next_alert(state, now=101))
         next_speech = dispatch_next_alert(state, now=first["queued_at"] + 10)
         self.assertEqual(next_speech["key"], "road:overspeed")
+
+    def test_higher_priority_duplicate_replaces_pending_event(self):
+        state = {}
+        self.assertTrue(enqueue_alert(
+            state,
+            {"key": "vision:person", "priority": 70, "cooldown": 5},
+            "Person nearby",
+            "English",
+            now=100,
+        ))
+        self.assertTrue(enqueue_alert(
+            state,
+            {
+                "key": "vision:person",
+                "priority": 100,
+                "cooldown": 5,
+                "timestamp_ms": 2400,
+            },
+            "Person is very close",
+            "English",
+            now=101,
+        ))
+        self.assertEqual(len(state["alert_queue"]), 1)
+        event = dispatch_next_alert(state, now=101)
+        self.assertEqual(event["priority"], 100)
+        self.assertEqual(event["message"], "Person is very close")
+        self.assertEqual(event["timestamp_ms"], 2400)
+
+    def test_higher_priority_event_can_override_its_own_cooldown(self):
+        state = {}
+        low = {"key": "road:risk", "priority": 50, "cooldown": 30}
+        self.assertTrue(enqueue_alert(state, low, "Risk is rising", "English", now=100))
+        dispatch_next_alert(state, now=100)
+        high = {"key": "road:risk", "priority": 90, "cooldown": 30}
+        self.assertTrue(enqueue_alert(state, high, "High risk ahead", "English", now=101))
 
 
 if __name__ == "__main__":

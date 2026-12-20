@@ -3,7 +3,6 @@ import time
 import streamlit.components.v1 as components
 import cv2
 from pathlib import Path
-import hashlib
 import tempfile
 import folium
 import json
@@ -26,6 +25,17 @@ from alert_coordinator import (
     dispatch_next_alert,
     enqueue_alert,
     generate_road_risk_event,
+)
+from video_pipeline import (
+    MAX_VIDEO_SIZE_BYTES,
+    OUTPUT_VIDEO_EXTENSION,
+    OUTPUT_VIDEO_FORMAT,
+    VideoProcessingError,
+    process_video_file,
+    remove_temp_file,
+    stage_uploaded_video,
+    uploaded_file_digest,
+    validate_video_file,
 )
 
 # App.py only reads these generated data files. Avoid importing osm_engine
@@ -57,6 +67,9 @@ if "last_voice_alerts" not in st.session_state:
 
 if "processed_video_id" not in st.session_state:
     st.session_state.processed_video_id = None
+
+if "processed_video_path" not in st.session_state:
+    st.session_state.processed_video_path = None
 
 if "last_browser_speech_at" not in st.session_state:
     st.session_state.last_browser_speech_at = 0.0
@@ -1252,58 +1265,86 @@ def speak_realtime_browser(text, lang_choice):
 # YOLO DETECTION -> VOICE ALERT CONNECTION
 # =========================================================
 
-def speak_yolo_hazard(close_hazard):
+def speak_yolo_hazard(
+    close_hazard,
+    video_timestamp_ms=None,
+    source_id="webcam",
+    include_gps_telemetry=False,
+):
+    """Create a visible YOLO warning and enqueue it through the shared queue."""
+    if not close_hazard:
+        if enable_audio:
+            next_alert = dispatch_next_alert(st.session_state)
+            if next_alert:
+                speak_realtime_browser(
+                    next_alert["message"], next_alert["language"]
+                )
+                st.session_state.last_browser_speech_at = time.time()
+        return None
 
-    if not enable_audio:
-        return
-
-    hazard_name = None
-    hazard_key = None
-    if close_hazard:
-        hazard_name = display_detection_label(
-            close_hazard.upper()
-        )
-        alert_text = get_voice_alert_text(
-            road_type,
-            display_safe_speed,
-            voice_lang,
-            close_hazard=hazard_name,
-            current_speed=display_speed,
-            risk_score=display_risk,
-            stopping_distance=display_stopping_dist,
-            curve_distance=(
-                gps_data.get("curve_distance") if gps_active else None
-            ),
-            curve_radius=(display_radius if gps_active else None),
-        )
-        hazard_key = str(close_hazard).casefold()
-        priority = 88 if hazard_key in {"person", "pedestrian", "bicycle", "motorcycle"} else 76
+    hazard_name = display_detection_label(str(close_hazard).upper())
+    alert_text = get_voice_alert_text(
+        road_type,
+        display_safe_speed if include_gps_telemetry and gps_active else None,
+        voice_lang,
+        close_hazard=hazard_name,
+        current_speed=(
+            display_speed if include_gps_telemetry and gps_active else None
+        ),
+        risk_score=(
+            display_risk if include_gps_telemetry and gps_active else None
+        ),
+        stopping_distance=(
+            display_stopping_dist
+            if include_gps_telemetry and gps_active else None
+        ),
+        curve_distance=(
+            gps_data.get("curve_distance")
+            if include_gps_telemetry and gps_active else None
+        ),
+        curve_radius=(
+            display_radius if include_gps_telemetry and gps_active else None
+        ),
+    )
+    hazard_key = str(close_hazard).casefold()
+    priority = (
+        88 if hazard_key in {"person", "pedestrian", "bicycle", "motorcycle"}
+        else 76
+    )
+    if include_gps_telemetry and gps_active:
         if display_is_overspeeding:
             priority += 8
         if display_risk >= 70:
             priority += 8
-        if gps_active and gps_data.get("curve_distance") is not None:
-            if gps_data["curve_distance"] <= display_stopping_dist:
-                priority = max(priority, 100)
+        curve_distance = gps_data.get("curve_distance")
+        if curve_distance is not None and curve_distance <= display_stopping_dist:
+            priority = max(priority, 100)
+
+    if enable_audio:
+        alert_event = {
+            "key": f"vision:{source_id}:{hazard_key}",
+            "priority": priority,
+            "cooldown": 5,
+        }
+        if video_timestamp_ms is not None:
+            alert_event["timestamp_ms"] = int(video_timestamp_ms)
         enqueue_alert(
             st.session_state,
-            {
-                "key": "vision:" + hazard_key,
-                "priority": priority,
-                "cooldown": 5,
-            },
+            alert_event,
             alert_text,
             voice_lang,
         )
-    next_alert = dispatch_next_alert(st.session_state)
-    if next_alert:
-        speak_realtime_browser(
-            next_alert["message"],
-            next_alert["language"]
-        )
-        st.session_state.last_browser_speech_at = time.time()
-        if hazard_key and next_alert["key"] == "vision:" + hazard_key:
-            st.session_state.last_voice_alerts[hazard_name] = time.time()
+        next_alert = dispatch_next_alert(st.session_state)
+        if next_alert:
+            speak_realtime_browser(
+                next_alert["message"],
+                next_alert["language"]
+            )
+            st.session_state.last_browser_speech_at = time.time()
+            if next_alert["key"] == alert_event["key"]:
+                st.session_state.last_voice_alerts[hazard_name] = time.time()
+
+    return alert_text
 
 # =========================================================
 # Language Selection
@@ -2058,12 +2099,13 @@ with left_col:
     video_box = st.empty()
     log_box = st.empty()
 
-    # Use GPS-connected dashboard values
-    vision_speed = display_speed
-    vision_safe_speed = display_safe_speed
-    vision_stopping_dist = display_stopping_dist
-    vision_overspeeding = display_is_overspeeding
-    vision_risk = display_risk
+    # Only pass synchronized, live values to camera inference. A simulator or
+    # unrelated current GPS fix must not be represented as recorded-video data.
+    vision_speed = display_speed if gps_active else None
+    vision_safe_speed = display_safe_speed if gps_active else None
+    vision_stopping_dist = display_stopping_dist if gps_active else 0
+    vision_overspeeding = display_is_overspeeding if gps_active else False
+    vision_risk = display_risk if gps_active else None
     vision_curve_radius = display_radius if gps_active else None
     vision_curve_distance = (
         gps_data.get("curve_distance") if gps_active else None
@@ -2087,7 +2129,8 @@ with left_col:
             help=ui_text(
                 "Supported formats: MP4, AVI, MOV and MKV",
                 "ये फ़ॉर्मैट चलेंगे: MP4, AVI, MOV और MKV"
-            )
+            ),
+            key="roadsense_video_upload"
         )
 
         run_ai = st.checkbox(
@@ -2096,18 +2139,73 @@ with left_col:
         )
 
         already_processed = False
-        video_bytes = None
         video_id = None
+        if uploaded_video:
+            if uploaded_video.size > MAX_VIDEO_SIZE_BYTES:
+                show(
+                    st, "danger",
+                    ui_text(
+                        "Video exceeds the 200 MB upload limit.",
+                        "वीडियो 200 MB की अपलोड सीमा से बड़ा है।"
+                    ),
+                    "❌"
+                )
+            else:
+                try:
+                    video_id = uploaded_file_digest(uploaded_video)
+                except VideoProcessingError as error:
+                    show(st, "danger", esc(error), "❌")
+
+        previous_video_id = st.session_state.get("processed_video_id")
+        previous_output = st.session_state.get("processed_video_path")
+        if video_id and previous_video_id and video_id != previous_video_id:
+            remove_temp_file(previous_output)
+            st.session_state.processed_video_id = None
+            st.session_state.processed_video_path = None
+            previous_video_id = None
+
+        if uploaded_video and video_id:
+            already_processed = (
+                st.session_state.get("processed_video_id") == video_id
+                and bool(st.session_state.get("processed_video_path"))
+                and os.path.isfile(st.session_state.processed_video_path)
+            )
 
         if uploaded_video and not run_ai:
-            # Unchecking the existing control allows an intentional rerun.
+            # Keep the existing uploader and panel. This preview makes a
+            # completed transfer visible before the user starts YOLO.
+            if st.session_state.get("processed_video_id") == video_id:
+                st.session_state.processed_video_id = None
+            upload_media_type = str(uploaded_video.type or "").lower()
+            if not upload_media_type.startswith("video/"):
+                upload_media_type = {
+                    ".mp4": "video/mp4",
+                    ".avi": "video/x-msvideo",
+                    ".mov": "video/quicktime",
+                    ".mkv": "video/x-matroska",
+                }.get(Path(uploaded_video.name).suffix.lower(), "video/mp4")
+            video_box.video(
+                uploaded_video,
+                format=upload_media_type,
+                width="stretch",
+            )
+            st.caption(
+                ui_text(
+                    f"Upload received · {uploaded_video.size / (1024 * 1024):.1f} MB. Enable AI Detection to analyze it.",
+                    f"वीडियो मिल गया · {uploaded_video.size / (1024 * 1024):.1f} MB। जाँच के लिए AI पहचान चालू करें।"
+                )
+            )
+        elif not uploaded_video:
+            remove_temp_file(st.session_state.get("processed_video_path"))
+            st.session_state.processed_video_path = None
             st.session_state.processed_video_id = None
-
-        elif uploaded_video and run_ai:
-            video_bytes = uploaded_video.getvalue()
-            video_id = hashlib.sha256(video_bytes).hexdigest()
-            already_processed = (
-                st.session_state.processed_video_id == video_id
+            show(
+                st, "info",
+                ui_text(
+                    "Upload a road video and enable AI Detection to begin analysis.",
+                    "जाँच शुरू करने के लिए सड़क का वीडियो अपलोड करें और AI पहचान चालू करें।"
+                ),
+                "👆"
             )
 
         reprocess_requested = False
@@ -2121,243 +2219,242 @@ with left_col:
                 key=f"reprocess_video_{video_id[:12]}"
             )
 
-        if uploaded_video and run_ai and (
+        if uploaded_video and run_ai and video_id and (
             not already_processed or reprocess_requested
         ):
-
             if reprocess_requested:
-                # Show a fresh result list for the intentional replay.
                 st.session_state.video_events = []
                 clear_pending_alerts(st.session_state, "vision:")
-                last_sent = st.session_state.setdefault(
-                    "alert_last_sent", {}
-                )
+                sent = st.session_state.setdefault("alert_last_sent", {})
                 st.session_state["alert_last_sent"] = {
-                    key: value for key, value in last_sent.items()
+                    key: value for key, value in sent.items()
+                    if not key.startswith("vision:")
+                }
+                priorities = st.session_state.setdefault(
+                    "alert_last_priority", {}
+                )
+                st.session_state["alert_last_priority"] = {
+                    key: value for key, value in priorities.items()
                     if not key.startswith("vision:")
                 }
 
-            temp_path = None
-            cap = None
-
+            staged_path = None
+            output_path = None
             progress = st.progress(0)
             status_text = st.empty()
             frame_text = st.empty()
 
             try:
-                suffix = os.path.splitext(uploaded_video.name)[1]
+                if uploaded_video.size > MAX_VIDEO_SIZE_BYTES:
+                    raise VideoProcessingError(
+                        "Video exceeds the 200 MB upload limit."
+                    )
+
+                show(
+                    status_text, "info",
+                    ui_text("Preparing the uploaded video...", "अपलोड किए गए वीडियो की तैयारी हो रही है..."),
+                    "⏳"
+                )
+                staged = stage_uploaded_video(uploaded_video)
+                staged_path = staged.path
+                if staged.digest != video_id:
+                    raise VideoProcessingError(
+                        "The uploaded file changed while it was being prepared. Upload it again."
+                    )
+                validate_video_file(staged_path)
+
+                previous_output = st.session_state.get("processed_video_path")
+                if previous_output:
+                    remove_temp_file(previous_output)
+                st.session_state.processed_video_path = None
 
                 with tempfile.NamedTemporaryFile(
+                    suffix=OUTPUT_VIDEO_EXTENSION,
+                    prefix="roadsense_annotated_",
                     delete=False,
-                    suffix=suffix
-                ) as tfile:
-                    tfile.write(video_bytes)
-                    temp_path = tfile.name
+                ) as output_file:
+                    output_path = output_file.name
 
-                cap = cv2.VideoCapture(temp_path)
+                show(
+                    status_text, "info",
+                    ui_text("Loading AI model...", "AI मॉडल लोड हो रहा है..."),
+                    "⏳"
+                )
+                model = load_ai()
+                show(
+                    status_text, "info",
+                    ui_text("AI detection started...", "AI पहचान शुरू हो गई है..."),
+                    "🧠"
+                )
 
-                if not cap.isOpened():
+                def uploaded_frame_processor(frame, cached_model):
+                    # A prerecorded clip has no synchronized GPS/vehicle
+                    # timeline. Do not stamp simulator or unrelated live GPS
+                    # physics onto its frames or speech alerts.
+                    return process_video_frame(
+                        frame,
+                        cached_model,
+                        None,
+                        None,
+                        0,
+                        False,
+                        risk_score=None,
+                        curve_radius=None,
+                        curve_distance=None,
+                    )
 
+                def record_video_event(event):
+                    timestamp_ms = event["timestamp_ms"]
+                    minutes, remainder = divmod(timestamp_ms, 60_000)
+                    seconds = remainder / 1000.0
+                    time_label = f"{minutes:02d}:{seconds:05.2f}"
+                    label = display_detection_label(event["label"])
+                    alert_text = speak_yolo_hazard(
+                        event["label"],
+                        video_timestamp_ms=timestamp_ms,
+                        source_id=video_id[:16],
+                        include_gps_telemetry=False,
+                    )
+                    st.session_state.video_events.append({
+                        "label": event["label"],
+                        "dist": event["dist"],
+                        "distance_type": event.get("distance_type", "estimated"),
+                        "timestamp_ms": timestamp_ms,
+                        "source": "uploaded_video",
+                    })
+                    if len(st.session_state.video_events) > 200:
+                        del st.session_state.video_events[:-200]
                     show(
-                        st, "danger",
-                        ui_text(
-                            "Video could not be opened. Check the file format.",
-                            "वीडियो नहीं खुला। फ़ाइल का फ़ॉर्मैट जाँचें।"
-                        ),
-                        "❌"
+                        log_box, "warn",
+                        ui_text("AI detected:", "AI ने यह पहचाना:")
+                        + f" {esc(label)} · {esc(time_label)} · {esc(alert_text)}",
+                        "⚠️"
                     )
 
-                else:
-
-                    total_frames = int(
-                        cap.get(cv2.CAP_PROP_FRAME_COUNT)
+                def update_video_progress(
+                    processed_rgb,
+                    processed_count,
+                    timestamp_ms,
+                    close_hazard,
+                    frame_events,
+                    reported_frames,
+                ):
+                    # Drain pending speech even on frames without a new event.
+                    if not frame_events:
+                        speak_yolo_hazard(
+                            None,
+                            source_id=video_id[:16],
+                            include_gps_telemetry=False,
+                        )
+                    refresh = (
+                        processed_count % 4 == 0
+                        or (
+                            reported_frames is not None
+                            and processed_count >= reported_frames
+                        )
                     )
-
-                    show(
-                        status_text, "info",
-                        ui_text(
-                            "Loading AI model...",
-                            "AI मॉडल लोड हो रहा है..."
-                        ),
-                        "⏳"
+                    if not refresh:
+                        return
+                    video_box.image(
+                        processed_rgb,
+                        channels="RGB",
+                        width="stretch"
                     )
-
-                    model = load_ai()
-
-                    show(
-                        status_text, "info",
-                        ui_text(
-                            "AI detection started...",
-                            "AI पहचान शुरू हो गई है..."
-                        ),
-                        "🧠"
-                    )
-
-                    frame_number = 0
-                    ui_update_interval = 4
-                    last_processed_rgb = None
-
-                    while cap.isOpened():
-
-                        ret, frame = cap.read()
-
-                        if not ret:
-                            break
-
-                        processed_rgb, close_hazard, new_events = (
-                            process_video_frame(
-                                frame,
-                                model,
-                                vision_speed,
-                                vision_safe_speed,
-                                vision_stopping_dist,
-                                vision_overspeeding,
-                                risk_score=vision_risk,
-                                curve_radius=vision_curve_radius,
-                                curve_distance=vision_curve_distance
+                    if reported_frames:
+                        progress.progress(
+                            min(processed_count / reported_frames, 1.0)
+                        )
+                        frame_text.caption(
+                            ui_text(
+                                f"Processed {processed_count} / {reported_frames} frames · video time {timestamp_ms / 1000:.2f} s",
+                                f"{processed_count} / {reported_frames} फ़्रेम प्रोसेस हुए · वीडियो समय {timestamp_ms / 1000:.2f} सेकंड"
+                            )
+                        )
+                    else:
+                        frame_text.caption(
+                            ui_text(
+                                f"Processed frames: {processed_count} · video time {timestamp_ms / 1000:.2f} s",
+                                f"प्रोसेस हुए फ़्रेम: {processed_count} · वीडियो समय {timestamp_ms / 1000:.2f} सेकंड"
                             )
                         )
 
-                        frame_number += 1
-
-                        last_processed_rgb = processed_rgb
-                        should_refresh_video_ui = (
-                            frame_number % ui_update_interval == 0
-                            or (total_frames > 0 and frame_number == total_frames)
-                        )
-
-                        if should_refresh_video_ui:
-                            video_box.image(
-                                processed_rgb,
-                                channels="RGB",
-                                width="stretch"
-                            )
-
-                        if total_frames > 0 and should_refresh_video_ui:
-
-                            progress_value = min(
-                                frame_number / total_frames,
-                                1.0
-                            )
-
-                            progress.progress(progress_value)
-
-                            frame_text.caption(
-                                ui_text(
-                                    f"Processed {frame_number} / {total_frames} frames",
-                                    f"{frame_number} / {total_frames} फ़्रेम प्रोसेस हुए"
-                                )
-                            )
-
-                        elif total_frames <= 0 and should_refresh_video_ui:
-
-                            frame_text.caption(
-                                ui_text(
-                                    f"Processed frames: {frame_number}",
-                                    f"प्रोसेस हुए फ़्रेम: {frame_number}"
-                                )
-                            )
-
-                        # Save detected events
-                        if new_events:
-
-                            for ev in new_events:
-                                st.session_state.video_events.append(
-                                    {
-                                        "label": ev["label"],
-                                        "dist": ev["dist"]
-                                    }
-                                )
-
-                        # The shared coordinator also drains queued alerts when
-                        # this frame has no new hazard.
-                        speak_yolo_hazard(close_hazard)
-
-                        if close_hazard:
-                            show(
-                                log_box, "warn",
-                                ui_text(
-                                    "AI detected:",
-                                    "AI ने यह पहचाना:"
-                                ) + " " + esc(
-                                    display_detection_label(close_hazard)
-                                ),
-                                "⚠️"
-                            )
-
-                    if last_processed_rgb is not None and frame_number % ui_update_interval:
-                        video_box.image(
-                            last_processed_rgb,
-                            channels="RGB",
-                            width="stretch"
-                        )
-                    progress.progress(1.0)
-                    st.session_state.processed_video_id = video_id
-
-                    show(
-                        status_text, "ok",
-                        ui_text(
-                            "Video processing completed.",
-                            "वीडियो प्रोसेसिंग पूरी हुई।"
-                        ),
-                        "✅"
+                report = process_video_file(
+                    staged_path,
+                    output_path,
+                    model,
+                    uploaded_frame_processor,
+                    on_frame=update_video_progress,
+                    on_event=record_video_event,
+                )
+                progress.progress(1.0)
+                st.session_state.processed_video_id = video_id
+                st.session_state.processed_video_path = output_path
+                fps_note = (
+                    ui_text(" · FPS estimated from missing metadata", " · FPS की जानकारी न मिलने पर अनुमान लगाया गया")
+                    if report.fps_was_estimated else ""
+                )
+                show(
+                    status_text, "ok",
+                    ui_text(
+                        f"Video processing completed · {report.processed_frames} frames · server staging {staged.staging_seconds:.2f}s · YOLO inference {report.inference_seconds:.2f}s · total decode, inference and output {report.processing_seconds:.2f}s{fps_note}",
+                        f"वीडियो प्रोसेसिंग पूरी हुई · {report.processed_frames} फ़्रेम · सर्वर तैयारी {staged.staging_seconds:.2f}s · YOLO जाँच {report.inference_seconds:.2f}s · डिकोड, जाँच और आउटपुट का कुल समय {report.processing_seconds:.2f}s{fps_note}"
+                    ),
+                    "✅"
+                )
+                show(
+                    st, "info",
+                    ui_text(
+                        "This annotated recording contains YOLO object detection only. It has no synchronized GPS coordinates or road-physics timeline.",
+                        "इस रिकॉर्डिंग में YOLO से वस्तुओं की पहचान दिखाई गई है। इसमें समकालिक GPS स्थान या सड़क-भौतिकी की समयरेखा नहीं है।"
+                    ),
+                    "ℹ️"
+                )
+                with open(output_path, "rb") as processed_video:
+                    video_box.video(
+                        processed_video,
+                        format=OUTPUT_VIDEO_FORMAT,
+                        width="stretch",
                     )
 
-                    show(
-                        st, "info",
-                        ui_text(
-                            "Video detections have no GPS coordinates unless separately supplied by a valid live GPS fix.",
-                            "वीडियो से मिली पहचान के GPS coordinates नहीं होते, जब तक अलग से मान्य live GPS स्थान उपलब्ध न हो।"
-                        ),
-                        "ℹ️"
-                    )
+                # One normal rerun displays the persisted output and does not
+                # repeat inference because the content hash is now recorded.
+                st.rerun()
 
-                    # Rerun once so the replay button becomes enabled and
-                    # Streamlit does not leave the just-completed button stale.
-                    st.rerun()
-
-            except Exception as e:
-
+            except Exception as error:
+                import logging
+                logging.getLogger(__name__).exception(
+                    "Uploaded-video processing failed"
+                )
+                if output_path:
+                    remove_temp_file(output_path)
+                st.session_state.processed_video_path = None
+                st.session_state.processed_video_id = None
                 show(
                     st, "danger",
                     ui_text(
-                        f"Video processing error: {esc(e)}",
-                        f"वीडियो प्रोसेसिंग में त्रुटि: {esc(e)}"
+                        f"Video processing error: {esc(error)}",
+                        f"वीडियो प्रोसेसिंग में त्रुटि: {esc(error)}"
                     ),
                     "❌"
                 )
-
             finally:
+                remove_temp_file(staged_path)
 
-                if cap is not None:
-                    cap.release()
-
-                if temp_path and os.path.exists(temp_path):
-                    try:
-                        os.remove(temp_path)
-                    except OSError:
-                        pass
-
-        elif uploaded_video and already_processed:
-
+        elif uploaded_video and run_ai and already_processed:
+            processed_path = st.session_state.processed_video_path
+            with open(processed_path, "rb") as processed_video:
+                video_box.video(
+                    processed_video,
+                    format=OUTPUT_VIDEO_FORMAT,
+                    width="stretch",
+                )
             show(
                 st, "ok",
                 ui_text(
-                    "This video has already been processed. Uncheck and recheck AI Detection to run it again.",
-                    "यह वीडियो प्रोसेस हो चुका है। दोबारा चलाने के लिए AI पहचान को बंद करके फिर चालू करें।"
+                    "This video has already been processed. Use Reprocess this video to run YOLO again.",
+                    "यह वीडियो प्रोसेस हो चुका है। YOLO को फिर चलाने के लिए इसी वीडियो को फिर से प्रोसेस करें।"
                 ),
                 "✅"
-            )
-
-        else:
-
-            show(
-                st, "info",
-                ui_text(
-                    "Upload a road video and enable AI Detection to begin analysis.",
-                    "जाँच शुरू करने के लिए सड़क का वीडियो अपलोड करें और AI पहचान चालू करें।"
-                ),
-                "👆"
             )
 
     # -----------------------------------------------------
@@ -2434,9 +2531,35 @@ with left_col:
                             width="stretch"
                         )
 
-                        # The shared coordinator also drains queued alerts when
-                        # this frame has no new hazard.
-                        speak_yolo_hazard(close_hazard)
+                        # Route each close-object event through the same
+                        # coordinator. Dispatch also drains queued warnings.
+                        if new_events:
+                            for event in new_events:
+                                st.session_state.video_events.append({
+                                    "label": event["label"],
+                                    "dist": event["dist"],
+                                    "distance_type": event.get("distance_type", "estimated"),
+                                    "source": "webcam",
+                                })
+                                if len(st.session_state.video_events) > 200:
+                                    del st.session_state.video_events[:-200]
+                                speak_yolo_hazard(
+                                    event["label"],
+                                    source_id="webcam",
+                                    include_gps_telemetry=True,
+                                )
+                                show(
+                                    log_box, "warn",
+                                    ui_text("AI detected:", "AI ने यह पहचाना:")
+                                    + " " + esc(display_detection_label(event["label"])),
+                                    "⚠️"
+                                )
+                        else:
+                            speak_yolo_hazard(
+                                None,
+                                source_id="webcam",
+                                include_gps_telemetry=True,
+                            )
 
                         processed_count += 1
 
@@ -2729,6 +2852,20 @@ if st.session_state.video_events:
         reversed(st.session_state.video_events[-10:]),
         start=1
     ):
+        event_time = ""
+        if event.get("timestamp_ms") is not None:
+            event_minutes, event_remainder = divmod(
+                int(event["timestamp_ms"]), 60_000
+            )
+            event_time = (
+                f"<span>{ui_text('Video', 'वीडियो')} "
+                f"{event_minutes:02d}:{event_remainder / 1000.0:05.2f}</span>"
+            )
+        distance_label = (
+            f"~{esc(event['dist'])} m"
+            if event.get("distance_type") == "estimated"
+            else f"{esc(event['dist'])} m"
+        )
 
         st.markdown(
             _h(
@@ -2736,7 +2873,8 @@ if st.session_state.video_events:
                 <div class="rs-event">
                     <span>{i}.</span>
                     <b>{esc(display_detection_label(event['label']))}</b>
-                    <span class="rs-dist">{esc(event['dist'])} m</span>
+                    {event_time}
+                    <span class="rs-dist">{distance_label}</span>
                 </div>
                 """
             ),

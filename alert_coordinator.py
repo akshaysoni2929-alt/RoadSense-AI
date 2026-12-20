@@ -97,24 +97,47 @@ def enqueue_alert(session_state, event, message, language, now=None):
         return False
     now = time.time() if now is None else float(now)
     key = str(event["key"])
+    priority = int(event.get("priority", 0))
     cooldown = max(0.0, float(event.get("cooldown", 0)))
     sent = session_state.setdefault("alert_last_sent", {})
-    if key in sent and now - float(sent[key] or 0) < cooldown:
+    sent_priority = session_state.setdefault("alert_last_priority", {})
+    if (
+        key in sent
+        and now - float(sent[key] or 0) < cooldown
+        and priority <= int(sent_priority.get(key, 0))
+    ):
         return False
 
     queue = session_state.setdefault("alert_queue", [])
-    if any(item["key"] == key for item in queue):
-        return False
+    for item in queue:
+        if item["key"] == key:
+            # Coalesce a duplicate while retaining the strongest message. A
+            # more urgent update must not be lost behind a pending lower one.
+            if priority > item["priority"]:
+                item.update({
+                    "priority": priority,
+                    "cooldown": cooldown,
+                    "message": str(message),
+                    "language": language,
+                    "queued_at": now,
+                })
+                if "timestamp_ms" in event:
+                    item["timestamp_ms"] = event["timestamp_ms"]
+                return True
+            return False
 
-    queue.append({
+    queued = {
         "key": key,
-        "priority": int(event.get("priority", 0)),
+        "priority": priority,
         "cooldown": cooldown,
         "message": str(message),
         "language": language,
         "queued_at": now,
         "sequence": session_state.setdefault("alert_sequence", 0),
-    })
+    }
+    if "timestamp_ms" in event:
+        queued["timestamp_ms"] = event["timestamp_ms"]
+    queue.append(queued)
     session_state["alert_sequence"] += 1
     return True
 
@@ -142,6 +165,9 @@ def dispatch_next_alert(session_state, now=None):
     )
     session_state["alert_speech_busy_until"] = now + duration
     session_state.setdefault("alert_last_sent", {})[event["key"]] = now
+    session_state.setdefault("alert_last_priority", {})[
+        event["key"]
+    ] = event["priority"]
     return event
 
 

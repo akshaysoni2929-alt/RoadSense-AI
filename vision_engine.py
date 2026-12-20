@@ -1,7 +1,12 @@
 
 import math
+import threading
+from pathlib import Path
 
 import cv2
+
+
+_MODEL_INFERENCE_LOCK = threading.RLock()
 
 
 def get_yolo_model():
@@ -9,7 +14,12 @@ def get_yolo_model():
     # inference. This keeps app startup and the upload request lightweight.
     from ultralytics import YOLO
 
-    return YOLO("yolov8n.pt")
+    weights = Path(__file__).resolve().parent / "yolov8n.pt"
+    if not weights.is_file():
+        raise FileNotFoundError(
+            f"YOLOv8-Nano weights are missing: {weights.name}"
+        )
+    return YOLO(str(weights))
 
 
 def get_voice_alert_text(
@@ -123,12 +133,16 @@ def process_video_frame(
 
     target_classes = [0, 1, 2, 3, 5, 7]
 
-    results = model(
-        frame,
-        classes=target_classes,
-        conf=0.4,
-        verbose=False
-    )
+    # The Streamlit resource cache can share one model between sessions. Keep
+    # inference serialized and explicitly use CPU on Community Cloud.
+    with _MODEL_INFERENCE_LOCK:
+        results = model(
+            frame,
+            classes=target_classes,
+            conf=0.4,
+            verbose=False,
+            device="cpu",
+        )
 
     close_obstacle_label = None
     detected_events = []
@@ -151,10 +165,14 @@ def process_video_frame(
                 1
             )
 
-            if estimated_distance < max(
-                25.0,
-                stopping_dist * 0.6
-            ):
+            try:
+                stopping_value = float(stopping_dist)
+            except (TypeError, ValueError, OverflowError):
+                stopping_value = 0.0
+            if not math.isfinite(stopping_value) or stopping_value < 0:
+                stopping_value = 0.0
+
+            if estimated_distance < max(25.0, stopping_value * 0.6):
                 color = (0, 0, 255)
 
                 tag = (
@@ -224,9 +242,16 @@ def process_video_frame(
         frame
     )
 
+    has_road_telemetry = (
+        current_speed is not None and safe_speed is not None
+    )
     alert_active = (
-        is_overspeeding
-        or (risk_score is not None and risk_score >= 70)
+        (has_road_telemetry and is_overspeeding)
+        or (
+            has_road_telemetry
+            and risk_score is not None
+            and risk_score >= 70
+        )
         or close_obstacle_label is not None
     )
 
@@ -244,30 +269,51 @@ def process_video_frame(
         -1
     )
 
-    cv2.putText(
-        frame,
-        f"SPEED: {current_speed} km/h | SAFE: {safe_speed} km/h",
-        (28, 35),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.5,
-        (255, 255, 255),
-        1
-    )
+    if has_road_telemetry:
+        cv2.putText(
+            frame,
+            f"GPS SPEED: {current_speed} km/h | SAFE: {safe_speed} km/h",
+            (28, 35),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (255, 255, 255),
+            1
+        )
 
-    status_text = (
-        "SLOW DOWN!" if alert_active
-        else "ROAD CLEAR"
-    )
-
-    cv2.putText(
-        frame,
-        f"STOP: {stopping_dist}m | RISK: {risk_score if risk_score is not None else '—'}% | {status_text}",
-        (28, 63),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.5,
-        status_color,
-        2
-    )
+        status_text = (
+            "SLOW DOWN!" if alert_active
+            else "ROAD RISK WITHIN LIMIT"
+        )
+        risk_label = risk_score if risk_score is not None else "—"
+        stop_label = stopping_dist if stopping_dist is not None else "—"
+        cv2.putText(
+            frame,
+            f"STOP: {stop_label}m | RISK: {risk_label}% | {status_text}",
+            (28, 63),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            status_color,
+            2
+        )
+    else:
+        cv2.putText(
+            frame,
+            "NO SYNCHRONIZED GPS TELEMETRY | YOLO OBJECT DETECTION",
+            (28, 42),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (255, 255, 255),
+            1
+        )
+        cv2.putText(
+            frame,
+            "CLOSE OBJECT DETECTED" if close_obstacle_label else "OBJECT SCAN",
+            (28, 72),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            status_color,
+            2
+        )
 
     try:
         valid_curve = (
@@ -281,7 +327,7 @@ def process_video_frame(
     except (TypeError, ValueError, OverflowError):
         valid_curve = False
 
-    if valid_curve:
+    if valid_curve and has_road_telemetry:
         cv2.putText(
             frame,
             f"CURVE AHEAD: {float(curve_distance):.0f}m | RADIUS: {float(curve_radius):.1f}m",

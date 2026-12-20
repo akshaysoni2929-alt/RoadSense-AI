@@ -1,9 +1,13 @@
 
-streamlit>=1.37
-opencv-python>=4.8
-ultralytics>=8.2
-osmnx>=2.0
-shapely>=2.0
-geopandas>=1.0
-pandas>=2.0
-folium>=0.16
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+streamlit==1.68.0
+opencv-python==5.1.0.95
+ultralytics==8.4.236
+torch==2.15.0+cpu
+torchvision==0.29.2+cpu
+osmnx==2.2.0
+shapely==2.2.0
+geopandas==1.2.1
+pandas==3.1.2
+folium==1.0.0
